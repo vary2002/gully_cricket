@@ -6,6 +6,10 @@ django-filter==24.3
 
 # Authentication
 djangorestframework-simplejwt==5.4.0
+google-auth==2.49.2
+PyJWT==2.12.1
+facebook-sdk==3.1.0
+msal==1.36.0
 
 # Database
 psycopg2-binary==2.9.10

@@ -40,13 +40,18 @@ class GenerateFixturesView(views.APIView):
                 {"error": "Fixtures can only be generated during setup."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        # Ensure all teams are assigned to pools
-        unassigned = tournament.teams.filter(pool__isnull=True).count()
-        if unassigned > 0:
+
+        # Auto-assign unassigned teams to pools in round-robin order
+        pools = list(tournament.pools.order_by("name"))
+        if not pools:
             return Response(
-                {"error": f"{unassigned} team(s) not assigned to a pool."},
+                {"error": "No pools found for this tournament."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        unassigned_teams = list(tournament.teams.filter(pool__isnull=True).order_by("name"))
+        for i, team in enumerate(unassigned_teams):
+            team.pool = pools[i % len(pools)]
+            team.save(update_fields=["pool"])
 
         match_number = 1
         created = []
@@ -211,6 +216,27 @@ class TossView(views.APIView):
         )
 
         match.refresh_from_db()
+        return Response(MatchSerializer(match).data)
+
+
+class StartInningsView(views.APIView):
+    """Transition from innings break to the second innings."""
+
+    def post(self, request, pk):
+        match = Match.objects.get(id=pk, tournament__created_by=request.user)
+        if match.status != Match.Status.INNINGS_BREAK:
+            return Response(
+                {"error": "Match is not in an innings break."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        innings2 = match.innings.filter(innings_number=2).first()
+        if not innings2:
+            return Response(
+                {"error": "Second innings not found."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        match.status = Match.Status.IN_PROGRESS
+        match.save(update_fields=["status"])
         return Response(MatchSerializer(match).data)
 
 

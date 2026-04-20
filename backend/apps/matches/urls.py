@@ -20,6 +20,7 @@ urlpatterns = [
     ),
     path("matches/<uuid:pk>/", views.MatchDetailView.as_view(), name="match-detail"),
     path("matches/<uuid:pk>/toss/", views.TossView.as_view(), name="match-toss"),
+    path("matches/<uuid:pk>/start-innings/", views.StartInningsView.as_view(), name="match-start-innings"),
     path("matches/<uuid:pk>/forfeit/", views.ForfeitView.as_view(), name="match-forfeit"),
     path("matches/<uuid:pk>/super-over/start/", views.SuperOverStartView.as_view(), name="super-over-start"),
     path("matches/<uuid:pk>/super-over/ball/", views.SuperOverBallView.as_view(), name="super-over-ball"),

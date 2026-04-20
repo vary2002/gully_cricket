@@ -255,6 +255,26 @@ export default function LiveScoring() {
 
   if (loading) return <PageLoader />
 
+  if (state?.match.status === 'SCHEDULED') {
+    return (
+      <div className="min-h-screen bg-ink-950 flex flex-col items-center justify-center p-6 text-center">
+        <div className="glass p-10 rounded-[3rem] border border-amber-500/20 max-w-sm w-full">
+          <div className="w-16 h-16 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mx-auto mb-6">
+            <Zap className="w-8 h-8 text-amber-500" />
+          </div>
+          <h2 className="text-xl font-black uppercase text-white mb-2">Toss Required</h2>
+          <p className="text-ink-500 text-sm mb-8">Complete the toss on the match page before starting live scoring.</p>
+          <button
+            onClick={() => navigate(`/matches/${id}`)}
+            className="w-full h-14 rounded-2xl bg-white text-ink-950 font-black uppercase tracking-widest text-xs shadow-glow-white/10"
+          >
+            Go to Match Page
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   if (!state) {
     return (
       <div className="min-h-screen bg-ink-950 flex flex-col items-center justify-center p-6 text-center">

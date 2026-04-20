@@ -16,7 +16,7 @@ class RecordBallView(views.APIView):
     def post(self, request, match_id):
         match = Match.objects.get(id=match_id, tournament__created_by=request.user)
 
-        if match.status not in (Match.Status.IN_PROGRESS, Match.Status.TOSS):
+        if match.status not in (Match.Status.IN_PROGRESS, Match.Status.TOSS, Match.Status.INNINGS_BREAK):
             return Response(
                 {"error": "Match is not in progress."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -33,8 +33,8 @@ class RecordBallView(views.APIView):
         serializer = BallInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        # Start match if still at TOSS
-        if match.status == Match.Status.TOSS:
+        # Advance match status to IN_PROGRESS if at TOSS or INNINGS_BREAK
+        if match.status in (Match.Status.TOSS, Match.Status.INNINGS_BREAK):
             match.status = Match.Status.IN_PROGRESS
             match.save(update_fields=["status"])
 
