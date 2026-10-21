@@ -72,6 +72,10 @@ class Match(models.Model):
         related_name="mom_awards",
     )
     result_summary = models.CharField(max_length=200, blank=True, default="")
+    # Overs per innings for this match only (rain / late start); falls back to the tournament.
+    overs = models.PositiveIntegerField(null=True, blank=True)
+    scheduled_at = models.DateTimeField(null=True, blank=True)
+    venue = models.CharField(max_length=100, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -100,6 +104,17 @@ class Innings(models.Model):
     total_overs = models.DecimalField(max_digits=4, decimal_places=1, default=0.0)
     extras = models.PositiveIntegerField(default=0)
     is_completed = models.BooleanField(default=False)
+    # Who is at the crease / bowling right now. Kept on the server so a page
+    # refresh or a second scorer device sees the same state.
+    striker = models.ForeignKey(
+        "teams.Player", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    non_striker = models.ForeignKey(
+        "teams.Player", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    bowler = models.ForeignKey(
+        "teams.Player", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

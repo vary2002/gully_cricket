@@ -1,22 +1,121 @@
-from rest_framework import generics, permissions, status
-from rest_framework.response import Response
-from rest_framework.views import APIView
-from rest_framework_simplejwt.tokens import RefreshToken
+"""Accounts.
+
+Sessions: the short-lived access token is returned in the response body and kept in
+memory by the frontend; the refresh token is only ever sent as an httpOnly cookie
+scoped to /api/auth/, so page scripts can never read it.
+"""
+
+import logging
+
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from google.oauth2 import id_token
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import default_token_generator
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.mail import send_mail
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
+from django.utils.text import slugify
 from google.auth.transport import requests as google_requests
-import requests
-import jwt
-import facebook
-from msal import ConfidentialClientApplication
+from google.oauth2 import id_token
+from rest_framework import generics, permissions, status
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+from rest_framework.exceptions import ValidationError
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .serializers import RegisterSerializer, UserSerializer
+from .serializers import PasswordResetConfirmSerializer, RegisterSerializer, UserSerializer
+from .tokens import email_verification_token
 
+logger = logging.getLogger(__name__)
 User = get_user_model()
 
-class RegisterView(generics.CreateAPIView):
-    """Register a new user account."""
+
+# ─── Session cookie helpers ──────────────────────────────────────────────────
+
+def _set_refresh_cookie(response, refresh):
+    response.set_cookie(
+        settings.AUTH_REFRESH_COOKIE,
+        str(refresh),
+        max_age=int(settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"].total_seconds()),
+        httponly=True,
+        secure=settings.AUTH_COOKIE_SECURE,
+        samesite="Lax",
+        path=settings.AUTH_COOKIE_PATH,
+    )
+    return response
+
+
+def _clear_refresh_cookie(response):
+    response.delete_cookie(settings.AUTH_REFRESH_COOKIE, path=settings.AUTH_COOKIE_PATH, samesite="Lax")
+    return response
+
+
+def _session_response(user, code=status.HTTP_200_OK, **extra):
+    refresh = RefreshToken.for_user(user)
+    response = Response(
+        {"access": str(refresh.access_token), "user": UserSerializer(user).data, **extra}, status=code
+    )
+    return _set_refresh_cookie(response, refresh)
+
+
+def _refresh_from(request):
+    return request.COOKIES.get(settings.AUTH_REFRESH_COOKIE) or request.data.get("refresh") or ""
+
+
+def _unique_username(preferred):
+    base = slugify(preferred or "")[:30] or "player"
+    candidate, n = base, 1
+    while User.objects.filter(username__iexact=candidate).exists():
+        n += 1
+        candidate = f"{base}-{n}"
+    return candidate
+
+
+def send_verification_email(user):
+    uid = urlsafe_base64_encode(force_bytes(user.pk))
+    token = email_verification_token.make_token(user)
+    link = f"{settings.FRONTEND_URL}/verify-email?uid={uid}&token={token}"
+    send_mail(
+        "Confirm your Gully Cricket email",
+        f"Hi {user.username},\n\nConfirm your email address to start creating tournaments:\n{link}\n\n"
+        "If you didn't sign up, you can ignore this email.",
+        settings.DEFAULT_FROM_EMAIL,
+        [user.email],
+        fail_silently=True,
+    )
+
+
+class AuthThrottleMixin:
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+
+# ─── Login / register / refresh / logout ─────────────────────────────────────
+
+class LoginView(AuthThrottleMixin, TokenObtainPairView):
+    """Email + password login. Emails are matched case-insensitively."""
+
+    def post(self, request, *args, **kwargs):
+        data = request.data.copy()
+        email = (data.get("email") or "").strip()
+        user = User.objects.filter(email__iexact=email).first()
+        data["email"] = user.email if user else email
+        serializer = self.get_serializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        response = Response({
+            "access": serializer.validated_data["access"],
+            "user": UserSerializer(serializer.user).data,
+        })
+        return _set_refresh_cookie(response, serializer.validated_data["refresh"])
+
+
+class RegisterView(AuthThrottleMixin, generics.CreateAPIView):
+    """Create an account, email a verification link and log straight in."""
 
     serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
@@ -25,10 +124,41 @@ class RegisterView(generics.CreateAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
-        return Response(
-            UserSerializer(user).data,
-            status=status.HTTP_201_CREATED,
-        )
+        send_verification_email(user)
+        return _session_response(user, status.HTTP_201_CREATED)
+
+
+class RefreshView(APIView):
+    """Swap the refresh cookie for a new access token (and a rotated cookie)."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = TokenRefreshSerializer(data={"refresh": _refresh_from(request)})
+        try:
+            serializer.is_valid(raise_exception=True)
+        except (InvalidToken, TokenError, ValidationError):
+            return _clear_refresh_cookie(Response({"error": "Session expired. Please log in again."},
+                                                  status=status.HTTP_401_UNAUTHORIZED))
+        response = Response({"access": serializer.validated_data["access"]})
+        if "refresh" in serializer.validated_data:
+            _set_refresh_cookie(response, serializer.validated_data["refresh"])
+        return response
+
+
+class LogoutView(APIView):
+    """Blacklist the refresh token and clear the cookie."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        try:
+            RefreshToken(_refresh_from(request)).blacklist()
+        except TokenError:
+            pass  # already invalid — nothing to do
+        return _clear_refresh_cookie(Response(status=status.HTTP_205_RESET_CONTENT))
 
 
 class MeView(generics.RetrieveAPIView):
@@ -40,70 +170,133 @@ class MeView(generics.RetrieveAPIView):
         return self.request.user
 
 
-class SocialLoginView(APIView):
-    """Unified Social Login View for Google, Facebook, Microsoft, and Apple."""
+class AuthProvidersView(APIView):
+    """Which social sign-in options are configured on this server."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        return Response({"google": bool(settings.GOOGLE_CLIENT_ID)})
+
+
+class SocialLoginView(AuthThrottleMixin, APIView):
+    """Sign in with a Google ID token (from Google Identity Services)."""
+
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        provider = request.data.get('provider')
-        token = request.data.get('token')
-
-        if not provider or not token:
-            return Response({'error': 'Provider and Token are required'}, status=status.HTTP_400_BAD_REQUEST)
-
+        provider = request.data.get("provider")
+        token = request.data.get("token")
+        if provider != "google" or not token:
+            return Response({"error": "Send a Google sign-in token."}, status=status.HTTP_400_BAD_REQUEST)
+        if not settings.GOOGLE_CLIENT_ID:
+            return Response({"error": "Google sign-in is not set up on this server."},
+                            status=status.HTTP_400_BAD_REQUEST)
         try:
-            user_data = {}
-            if provider == 'google':
-                user_data = self._verify_google(token)
-            elif provider == 'facebook':
-                user_data = self._verify_facebook(token)
-            elif provider == 'microsoft':
-                user_data = self._verify_microsoft(token)
-            elif provider == 'apple':
-                user_data = self._verify_apple(token)
-            else:
-                return Response({'error': 'Invalid provider'}, status=status.HTTP_400_BAD_REQUEST)
+            info = id_token.verify_oauth2_token(token, google_requests.Request(), settings.GOOGLE_CLIENT_ID)
+        except ValueError:
+            logger.info("Rejected Google sign-in token", exc_info=True)
+            return Response({"error": "Google sign-in failed. Please try again."},
+                            status=status.HTTP_401_UNAUTHORIZED)
 
-            email = user_data.get('email')
-            if not email:
-                return Response({'error': 'Could not retrieve email from social provider'}, status=status.HTTP_400_BAD_REQUEST)
+        email = (info.get("email") or "").lower()
+        if not email or not info.get("email_verified"):
+            return Response({"error": "Your Google account email is not verified."},
+                            status=status.HTTP_401_UNAUTHORIZED)
 
-            username = user_data.get('name', email.split('@')[0])
-            user, created = User.objects.get_or_create(email=email, defaults={'username': username})
+        user = User.objects.filter(email__iexact=email).first()
+        created = user is None
+        if created:
+            user = User(email=email, username=_unique_username(info.get("name") or email.split("@")[0]),
+                        email_verified=True)
+            user.set_unusable_password()
+            user.save()
+        elif not user.email_verified:
+            user.email_verified = True  # Google has confirmed they own this address
+            user.save(update_fields=["email_verified"])
+        return _session_response(user, created=created)
 
-            refresh = RefreshToken.for_user(user)
-            return Response({
-                'access': str(refresh.access_token),
-                'refresh': str(refresh),
-                'user': UserSerializer(user).data,
-                'created': created
-            })
 
-        except Exception as e:
-            return Response({'error': str(e)}, status=status.HTTP_401_UNAUTHORIZED)
+# ─── Email verification ──────────────────────────────────────────────────────
 
-    def _verify_google(self, token):
-        client_id = settings.GOOGLE_CLIENT_ID
-        if not client_id:
-            raise ValueError("GOOGLE_CLIENT_ID not configured in backend settings.")
-        idinfo = id_token.verify_oauth2_token(token, google_requests.Request(), client_id)
-        return {'email': idinfo['email'], 'name': idinfo.get('name')}
+def _user_from_uid(uid):
+    try:
+        return User.objects.get(pk=force_str(urlsafe_base64_decode(uid)))
+    except (User.DoesNotExist, ValueError, TypeError, DjangoValidationError):
+        return None
 
-    def _verify_facebook(self, token):
-        graph = facebook.GraphAPI(access_token=token)
-        profile = graph.get_object('me', fields='name,email')
-        return {'email': profile.get('email'), 'name': profile.get('name')}
 
-    def _verify_microsoft(self, token):
-        # Microsoft token verification usually involves calling Graph API
-        headers = {'Authorization': f'Bearer {token}'}
-        res = requests.get('https://graph.microsoft.com/v1.0/me', headers=headers)
-        res.raise_for_status()
-        data = res.json()
-        return {'email': data.get('mail') or data.get('userPrincipalName'), 'name': data.get('displayName')}
+class VerifyEmailView(AuthThrottleMixin, APIView):
+    """{uid, token} from the emailed link."""
 
-    def _verify_apple(self, token):
-        # Apple verification involves decoding a JWT with Apple's public keys
-        # This is a simplified version; in production, use a library like 'apple-id-token-verifier'
-        decoded = jwt.decode(token, options={"verify_signature": False})
-        return {'email': decoded.get('email'), 'name': decoded.get('name')}
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        user = _user_from_uid(request.data.get("uid", ""))
+        if user and user.email_verified:
+            return Response({"detail": "Your email is already confirmed.", "user": UserSerializer(user).data})
+        if user is None or not email_verification_token.check_token(user, request.data.get("token", "")):
+            return Response({"error": "This confirmation link is invalid or has expired."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        user.email_verified = True
+        user.save(update_fields=["email_verified"])
+        return Response({"detail": "Email confirmed. You can create tournaments now.",
+                         "user": UserSerializer(user).data})
+
+
+class ResendVerificationView(APIView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "verify_resend"
+
+    def post(self, request):
+        if request.user.email_verified:
+            return Response({"detail": "Your email is already confirmed."})
+        send_verification_email(request.user)
+        return Response({"detail": f"We sent a new link to {request.user.email}."})
+
+
+# ─── Password reset ──────────────────────────────────────────────────────────
+
+class PasswordResetRequestView(AuthThrottleMixin, APIView):
+    """Email a reset link. Always answers the same way so emails can't be probed."""
+
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        email = (request.data.get("email") or "").strip()
+        user = User.objects.filter(email__iexact=email, is_active=True).first()
+        if user:
+            uid = urlsafe_base64_encode(force_bytes(user.pk))
+            token = default_token_generator.make_token(user)
+            link = f"{settings.FRONTEND_URL}/reset-password?uid={uid}&token={token}"
+            send_mail(
+                "Reset your Gully Cricket password",
+                f"Hi {user.username},\n\nUse this link to choose a new password:\n{link}\n\n"
+                "If you didn't ask for this, you can ignore this email.",
+                settings.DEFAULT_FROM_EMAIL,
+                [user.email],
+                fail_silently=True,
+            )
+        return Response({"detail": "If that email has an account, a reset link is on its way."})
+
+
+class PasswordResetConfirmView(AuthThrottleMixin, APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = PasswordResetConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        user = _user_from_uid(data["uid"])
+        if user is None or not default_token_generator.check_token(user, data["token"]):
+            return Response({"error": "This reset link is invalid or has expired."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        try:
+            validate_password(data["password"], user)
+        except DjangoValidationError as e:
+            return Response({"password": list(e.messages)}, status=status.HTTP_400_BAD_REQUEST)
+        user.set_password(data["password"])
+        # Resetting by email proves the address is theirs.
+        user.email_verified = True
+        user.save(update_fields=["password", "email_verified"])
+        return Response({"detail": "Password updated. You can log in now."})

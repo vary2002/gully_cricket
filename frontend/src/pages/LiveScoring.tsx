@@ -1,628 +1,672 @@
-import { useEffect, useState, useCallback, useMemo } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
-import api from '../services/api'
-import type { Match, Team, Player, Innings, Ball } from '../types'
-import { 
-  ArrowLeft, RotateCcw, Zap, Users, Target, 
-  ShieldCheck, Star, ChevronDown, Trophy, 
-  Activity, CircleDot, Clock, UserMinus, UserCheck, Download,
-  Layout, LogOut, Coffee, History, X, Undo2
-} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
+import { ArrowLeft, ArrowLeftRight, CloudOff, History, Radio, Undo2, Wifi, WifiOff } from 'lucide-react'
+import api, { apiError } from '../services/api'
+import type { Ball, BallEvents, ExtraType, LiveState, Player, WicketType } from '../types'
+import { type BallInput, type QueuedAction, applyAction, isNetworkError, loadQueue, sameDelivery, saveQueue } from '../lib/offlineScoring'
 import { PageLoader } from '../components/ui/Spinner'
+import { Modal } from '../components/ui/Modal'
+import { Button } from '../components/ui/Button'
+import { BALL_TONE_CLASS, WICKET_LABEL, ballLabel, ballPosition, ballTone, chaseInfo, isLegal, oversToBalls, runRate } from '../lib/cricket'
+import { computeBatting, computeBowling } from '../lib/matchStats'
+import { useLiveUpdates } from '../lib/live'
 
-interface ScoringState {
-  match: Match
-  teams: Team[]
-  currentInnings: Innings | null
-  balls: Ball[]
-  target: number | null
-}
-
-function ballDisplay(b: Ball) {
-  if (b.is_wicket) return 'W'
-  if (b.is_wide) return `Wd${b.extra_runs > 0 ? '+' + b.extra_runs : ''}`
-  if (b.is_noball) return `Nb${b.runs_scored > 0 ? '+' + b.runs_scored : ''}`
-  if (b.runs_scored === 0) return '·'
-  return String(b.runs_scored)
-}
-
-function ballColor(b: Ball) {
-  if (b.is_wicket) return 'bg-rose-600 text-white'
-  if (b.runs_scored === 6) return 'bg-purple-600 text-white shadow-glow-purple/20'
-  if (b.runs_scored === 4) return 'bg-emerald-600 text-white shadow-glow-emerald/20'
-  if (b.is_wide || b.is_noball) return 'bg-amber-600 text-ink-950'
-  return 'bg-white/10 text-ink-300'
-}
+type Slot = 'striker' | 'non_striker' | 'bowler'
+const SLOT_LABEL: Record<Slot, string> = { striker: 'Striker', non_striker: 'Non-striker', bowler: 'Bowler' }
+const EXTRA_LABEL: Record<ExtraType, string> = { WIDE: 'Wide', NO_BALL: 'No-ball', BYE: 'Bye', LEG_BYE: 'Leg-bye' }
 
 export default function LiveScoring() {
   const { id } = useParams<{ id: string }>()
-  const navigate = useNavigate()
-  
-  const [state, setState] = useState<ScoringState | null>(null)
+  const [serverState, setServerState] = useState<LiveState | null>(null)
+  // Balls / crease changes saved on this phone while offline, oldest first.
+  const [queue, setQueue] = useState<QueuedAction[]>(() => loadQueue(id))
+  const [syncing, setSyncing] = useState(false)
+  const flushing = useRef(false)
+  // What the scorer sees: the server's state with any unsynced actions applied on top.
+  const state = useMemo(() => (serverState ? queue.reduce(applyAction, serverState) : null), [serverState, queue])
   const [loading, setLoading] = useState(true)
-  const [submitting, setSubmitting] = useState(false)
-  
-  // Console States
-  const [striker, setStriker] = useState('')
-  const [nonStriker, setNonStriker] = useState('')
-  const [bowler, setBowler] = useState('')
-  const [showHistory, setShowHistory] = useState(false)
-  
-  // Wicket Logic
+  const [sending, setSending] = useState(false)
+  const [picker, setPicker] = useState<Slot | null>(null)
+  const [extra, setExtra] = useState<ExtraType | null>(null)
   const [showWicket, setShowWicket] = useState(false)
-  const [wicketType, setWicketType] = useState('BOWLED')
-  const [dismissedPlayer, setDismissedPlayer] = useState('')
-  const [fielder, setFielder] = useState('')
+  const [showHistory, setShowHistory] = useState(false)
 
-  const loadData = useCallback(async () => {
+  const load = useCallback(async () => {
     if (!id) return
     try {
-      // 1. Fetch match and scorecard first
-      const [mRes, scRes] = await Promise.all([
-        api.get(`/matches/${id}/`),
-        api.get(`/matches/${id}/scorecard/`),
-      ])
-      
-      const match = mRes.data
-      const scData = scRes.data
-
-      if (!match?.tournament) {
-        throw new Error('Tournament reference missing');
-      }
-
-      // 2. Fetch teams using the tournament ID from match
-      const tRes = await api.get(`/tournaments/${match.tournament}/teams/`)
-      const rawTeams = tRes.data.results || tRes.data
-      const teams = Array.isArray(rawTeams) ? rawTeams : []
-      
-      const currentInnings = match.innings?.find((i: Innings) => !i.is_completed) 
-        || match.innings?.[match.innings.length - 1] 
-        || null
-      
-      const balls = currentInnings 
-        ? (scData.innings?.find((si: any) => si.innings.id === currentInnings.id)?.balls || [])
-        : []
-
-      const inn1 = match.innings?.find((i: Innings) => i.innings_number === 1)
-      const target = (currentInnings?.innings_number === 2 && inn1) ? inn1.total_runs + 1 : null
-
-      setState({ match, teams, currentInnings, balls, target })
-    } catch (err: any) {
-      console.error('Sync Error:', err)
-      toast.error(`Sync Failed: ${err.message || 'Check connection'}`)
+      const res = await api.get<LiveState>(`/matches/${id}/live/`)
+      setServerState(res.data)
+    } catch (err) {
+      toast.error(apiError(err, 'Could not load the match.'))
     } finally {
       setLoading(false)
     }
   }, [id])
 
-  useEffect(() => { loadData() }, [loadData])
+  useEffect(() => { load() }, [load])
+  const { connected } = useLiveUpdates('match', id, load, { fallbackMs: 10000 })
 
-  // Derived Match Intelligence
-  const outPlayerIds = useMemo(() => {
-    if (!state) return new Set<string>()
-    return new Set(state.balls.filter(b => b.is_wicket).map(b => b.dismissed_player).filter(Boolean) as string[])
-  }, [state])
-
-  const bowlerStats = useMemo(() => {
-    if (!state) return {}
-    const stats: Record<string, { runs: number, wickets: number, balls: number, oversText: string }> = {}
-    state.balls.forEach(b => {
-      if (!stats[b.bowler]) stats[b.bowler] = { runs: 0, wickets: 0, balls: 0, oversText: '0.0' }
-      const s = stats[b.bowler]
-      s.runs += (b.runs_scored + b.extra_runs)
-      if (b.is_wicket && !['RUN_OUT', 'RETIRED_HURT'].includes(b.wicket_type || '')) s.wickets++
-      if (!b.is_wide && !b.is_noball) s.balls++
-      s.oversText = `${Math.floor(s.balls / 6)}.${s.balls % 6}`
-    })
-    return stats
-  }, [state])
-
-  // ─── Actions ───
-
-  const downloadLogs = () => {
-    if (!state) return
-    const headers = ['Over', 'Ball', 'Bowler', 'Striker', 'Runs', 'Extra', 'Type', 'Wicket', 'Dismissed']
-    const allPlayers = Array.isArray(state.teams) ? state.teams.flatMap(t => t.players || []) : []
-    const rows = state.balls.map(b => [
-      b.over_number,
-      b.ball_number,
-      allPlayers.find(p => p.id === b.bowler)?.name || b.bowler,
-      allPlayers.find(p => p.id === b.striker)?.name || b.striker,
-      b.runs_scored,
-      b.extra_runs,
-      b.is_wide ? 'Wide' : b.is_noball ? 'No Ball' : 'Legal',
-      b.is_wicket ? b.wicket_type : 'No',
-      b.dismissed_player ? allPlayers.find(p => p.id === b.dismissed_player)?.name : ''
-    ])
-    
-    const csvContent = [headers, ...rows].map(e => e.join(",")).join("\n")
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement("a")
-    link.setAttribute("href", url)
-    link.setAttribute("download", `match_${state.match.match_number}_logs.csv`)
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-  }
-
-  const revertToBall = async (ballId: string) => {
-    if(!confirm("Revert match to this point? All balls after this will be deleted.")) return;
+  /** Replay saved actions in order. Stops (keeping the rest) on no signal or a rejection. */
+  const flush = useCallback(async () => {
+    if (!id || flushing.current) return
+    let pending = loadQueue(id)
+    if (!pending.length) return
+    flushing.current = true
+    setSyncing(true)
     try {
-      await api.post(`/matches/${id}/revert-ball/`, { ball_id: ballId });
-      toast.success("Match rewound");
-      loadData();
-    } catch {
-      toast.error("Revert failed");
-    }
-  }
-
-  async function recordBall(runs: number, extras?: { is_wide?: boolean; is_noball?: boolean }) {
-    if (!striker || !nonStriker || !bowler) {
-      toast.error('Complete Crease Setup first')
-      return
-    }
-    setSubmitting(true)
-    try {
-      await api.post(`/matches/${id}/ball/`, {
-        runs_scored: runs,
-        is_wide: extras?.is_wide || false,
-        is_noball: extras?.is_noball || false,
-        is_wicket: false,
-        extra_runs: 0,
-        striker_id: striker,
-        non_striker_id: nonStriker,
-        bowler_id: bowler,
-      })
-      
-      let nextS = striker; let nextNS = nonStriker;
-      if (runs % 2 !== 0) [nextS, nextNS] = [nextNS, nextS];
-
-      const currentBalls = (state?.balls || []).filter(b => b.over_number === Math.floor(Number(state?.currentInnings?.total_overs || 0)) && !b.is_wide && !b.is_noball).length;
-      if ((currentBalls + (extras?.is_wide || extras?.is_noball ? 0 : 1)) === 6) {
-        [nextS, nextNS] = [nextNS, nextS];
-        setBowler('');
-        toast.success('Over Complete!');
+      while (pending.length) {
+        const action = pending[0]
+        try {
+          if (action.kind === 'ball') {
+            const res = await api.post(`/matches/${id}/ball/`, { ...action.input, expected_sequence: action.expected })
+            setServerState(res.data.state)
+          } else {
+            const res = await api.post<LiveState>(`/matches/${id}/crease/`, action.body)
+            setServerState(res.data)
+          }
+        } catch (err: any) {
+          if (isNetworkError(err)) return // still offline: try again later
+          if (action.kind === 'ball' && err.response.status === 409) {
+            const live = (await api.get<LiveState>(`/matches/${id}/live/`)).data
+            setServerState(live)
+            const bundle = live.innings.find((b) => b.innings.innings_number === action.innings)
+            if (!sameDelivery(bundle?.balls[action.expected], action.input)) {
+              toast.error('Someone else scored this match while you were offline. Check your saved balls, then sync or discard them.', { duration: 9000 })
+              return
+            }
+            // The ball reached the server before the signal dropped: skip it.
+          } else {
+            toast.error(`A saved ${action.kind === 'ball' ? 'ball' : 'player change'} was rejected: ${apiError(err)}`, { duration: 9000 })
+            return
+          }
+        }
+        pending = pending.slice(1)
+        saveQueue(id, pending)
+        setQueue(pending)
       }
-
-      setStriker(nextS); setNonStriker(nextNS);
-      await loadData()
-    } catch (err: any) {
-      toast.error(err.response?.data?.error || 'Failed to record ball')
+      toast.success('Saved balls synced')
     } finally {
-      setSubmitting(false)
+      flushing.current = false
+      setSyncing(false)
     }
-  }
+  }, [id])
 
-  async function recordWicket() {
-    if (!striker || !nonStriker || !bowler || !dismissedPlayer) {
-      toast.error('Details missing')
-      return
+  useEffect(() => { if (connected) flush() }, [connected, flush])
+  useEffect(() => {
+    const onOnline = () => flush()
+    window.addEventListener('online', onOnline)
+    const timer = window.setInterval(() => { if (loadQueue(id).length) flush() }, 15000)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.clearInterval(timer)
     }
-    
-    const needsFielder = ['CAUGHT', 'RUN_OUT', 'STUMPED'].includes(wicketType)
-    if (needsFielder && !fielder) {
-      toast.error('Select a fielder')
-      return
+  }, [flush, id])
+
+  // ── Derived state ──
+  const derived = useMemo(() => {
+    if (!state) return null
+    const number = state.active_innings ?? (state.innings.find((b) => b.balls.length)?.innings.innings_number ?? 1)
+    const bundle = state.innings.find((b) => b.innings.innings_number === number) ?? state.innings[0]
+    if (!bundle) return null
+    const inn = bundle.innings
+    const teamMap = Object.fromEntries(state.teams.map((t) => [t.id, t]))
+    const batting = teamMap[inn.batting_team]
+    const bowling = teamMap[inn.bowling_team]
+    const out = new Set(bundle.balls.filter((b) => b.is_wicket && b.dismissed_player).map((b) => b.dismissed_player!))
+    const legal = bundle.balls.filter(isLegal).length
+    const overIdx = Math.floor(legal / 6)
+    let overBalls = bundle.balls.filter((b) => b.over_number === overIdx)
+    let overLabel = `Over ${overIdx + 1}`
+    if (!overBalls.length && legal > 0) {
+      overBalls = bundle.balls.filter((b) => b.over_number === overIdx - 1)
+      overLabel = `Over ${overIdx} complete`
     }
+    const lastOverBowler = legal && legal % 6 === 0 ? [...bundle.balls].reverse().find(isLegal)?.bowler ?? null : null
+    const batters = computeBatting(bundle.balls, batting?.players ?? [], {}, { striker: inn.striker, non_striker: inn.non_striker })
+    const bowlers = computeBowling(bundle.balls, bowling?.players ?? [])
+    return { bundle, inn, batting, bowling, out, legal, overBalls, overLabel, lastOverBowler, batters, bowlers }
+  }, [state])
 
-    setSubmitting(true)
-    try {
-      await api.post(`/matches/${id}/ball/`, {
-        runs_scored: 0, is_wide: false, is_noball: false, is_wicket: true,
-        wicket_type: wicketType, extra_runs: 0, striker_id: striker,
-        non_striker_id: nonStriker, bowler_id: bowler,
-        fielder_id: needsFielder ? fielder : null,
-        dismissed_player_id: dismissedPlayer,
-      })
-
-      if (dismissedPlayer === striker) setStriker('')
-      else if (dismissedPlayer === nonStriker) setNonStriker('')
-
-      setShowWicket(false); setDismissedPlayer(''); setFielder('');
-      toast.success('Wicket Logged')
-      await loadData()
-    } catch (err: any) {
-      toast.error('Failed to record wicket')
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  const swapStrike = () => {
-    const s = striker; setStriker(nonStriker); setNonStriker(s);
-  };
-
-  // Drag & Drop Handlers
-  const onDragStart = (e: React.DragEvent, playerId: string) => {
-    e.dataTransfer.setData("playerId", playerId);
-  }
-
-  const onDrop = (e: React.DragEvent, pos: 'striker' | 'nonStriker' | 'bowler') => {
-    e.preventDefault();
-    const pid = e.dataTransfer.getData("playerId");
-    if (pos === 'striker') {
-       if (pid === nonStriker) setNonStriker('');
-       setStriker(pid);
-    } else if (pos === 'nonStriker') {
-       if (pid === striker) setStriker('');
-       setNonStriker(pid);
-    } else {
-       setBowler(pid);
-    }
-  }
+  // Ask for whoever is missing at the crease.
+  useEffect(() => {
+    if (!state || !derived || picker || showWicket || extra) return
+    const { inn } = derived
+    const live = ['TOSS', 'IN_PROGRESS', 'INNINGS_BREAK'].includes(state.match.status) && !inn.is_completed
+    if (!live || !state.can_score) return
+    if (!inn.striker) setPicker('striker')
+    else if (!inn.non_striker) setPicker('non_striker')
+    else if (!inn.bowler) setPicker('bowler')
+  }, [state, derived, picker, showWicket, extra])
 
   if (loading) return <PageLoader />
-
-  if (state?.match.status === 'SCHEDULED') {
+  if (!state || !derived) {
     return (
-      <div className="min-h-screen bg-ink-950 flex flex-col items-center justify-center p-6 text-center">
-        <div className="glass p-10 rounded-[3rem] border border-amber-500/20 max-w-sm w-full">
-          <div className="w-16 h-16 rounded-full bg-amber-500/10 border border-amber-500/20 flex items-center justify-center mx-auto mb-6">
-            <Zap className="w-8 h-8 text-amber-500" />
-          </div>
-          <h2 className="text-xl font-black uppercase text-white mb-2">Toss Required</h2>
-          <p className="text-ink-500 text-sm mb-8">Complete the toss on the match page before starting live scoring.</p>
-          <button
-            onClick={() => navigate(`/matches/${id}`)}
-            className="w-full h-14 rounded-2xl bg-white text-ink-950 font-black uppercase tracking-widest text-xs shadow-glow-white/10"
-          >
-            Go to Match Page
-          </button>
+      <div className="min-h-screen bg-ink-950 text-white flex items-center justify-center p-6 text-center">
+        <div>
+          <p className="text-xl font-bold mb-2">Couldn't load this match</p>
+          <Button onClick={load}>Try again</Button>
         </div>
       </div>
     )
   }
 
-  if (!state) {
-    return (
-      <div className="min-h-screen bg-ink-950 flex flex-col items-center justify-center p-6 text-center">
-         <div className="glass p-10 rounded-[3rem] border border-rose-500/20 max-w-sm w-full">
-            <div className="w-16 h-16 rounded-full bg-rose-500/10 border border-rose-500/20 flex items-center justify-center mx-auto mb-6">
-               <Zap className="w-8 h-8 text-rose-500" />
-            </div>
-            <h2 className="text-xl font-black uppercase text-white mb-2">Terminal Offline</h2>
-            <p className="text-ink-500 text-sm mb-8">Failed to synchronize match protocol. Please check your network or return to the tournament page.</p>
-            <button 
-              onClick={() => navigate(-1)} 
-              className="w-full h-14 rounded-2xl bg-white text-ink-950 font-black uppercase tracking-widest text-xs shadow-glow-white/10"
-            >
-               Abort & Return
-            </button>
-         </div>
-      </div>
-    )
+  function enqueue(action: QueuedAction) {
+    const next = [...queue, action]
+    saveQueue(id!, next)
+    setQueue(next)
+    toast('No signal: saved on this phone. It will sync automatically.', { id: 'offline', icon: '📵' })
   }
 
-  const { match, teams, currentInnings, balls, target } = state
-  const teamMap = Object.fromEntries(teams.map((t) => [t.id, t]))
-  const battingTeam = currentInnings ? teamMap[currentInnings.batting_team] : null
-  const bowlingTeam = currentInnings ? teamMap[currentInnings.bowling_team] : null
-  
-  const battingPlayers = battingTeam?.players || []
-  const bowlingPlayers = bowlingTeam?.players || []
+  async function undo() {
+    if (queue.length) {
+      const next = queue.slice(0, -1)
+      saveQueue(id!, next)
+      setQueue(next)
+      toast.success('Removed the last unsynced entry')
+      return
+    }
+    setSending(true)
+    try {
+      const res = await api.post(`/matches/${id}/undo-ball/`)
+      setServerState(res.data.state)
+      toast.success('Last ball undone')
+    } catch (err) {
+      toast.error(apiError(err))
+    } finally {
+      setSending(false)
+    }
+  }
 
-  // Player Categorization
-  const availableBatters = battingPlayers.filter(p => !outPlayerIds.has(p.id) && p.id !== striker && p.id !== nonStriker)
-  const outBatters = battingPlayers.filter(p => outPlayerIds.has(p.id))
+  const { match } = state
+  const { bundle, inn, batting, bowling, out, overBalls, overLabel, lastOverBowler, batters, bowlers } = derived
+  const status = match.status
 
-  const currentOverNum = Math.floor(Number(currentInnings?.total_overs || 0))
-  const currentOverBalls = balls.filter(b => b.over_number === currentOverNum)
+  if (!state.can_score) {
+    return <Shell id={id!} title={`${match.team1_name} vs ${match.team2_name}`}>
+      <p className="text-center text-ink-300 p-8">Only the organizer or a scorer can score this match. <Link to={`/m/${id}`} className="text-neon-cyan underline">Watch it live</Link>.</p>
+    </Shell>
+  }
+  if (status === 'SCHEDULED') {
+    return <Shell id={id!} title="Toss first">
+      <div className="p-8 text-center space-y-4">
+        <p className="text-ink-300">Record the toss before scoring.</p>
+        <Link to={`/matches/${id}`} className="inline-block bg-white text-ink-950 px-5 py-3 rounded-xl font-semibold">Go to the toss</Link>
+      </div>
+    </Shell>
+  }
+  if (['COMPLETED', 'FORFEITED', 'ABANDONED'].includes(status)) {
+    const tiedKO = status === 'COMPLETED' && !match.winner && match.stage !== 'POOL'
+    return <Shell id={id!} title="Match finished">
+      <div className="p-6 text-center space-y-5">
+        <p className="text-2xl font-display font-bold">{match.result_summary || 'Finished'}</p>
+        {state.innings.map((b) => (
+          <p key={b.innings.id} className="text-ink-300">
+            {state.teams.find((t) => t.id === b.innings.batting_team)?.name}: <strong>{b.innings.total_runs}/{b.innings.total_wickets}</strong> ({b.innings.total_overs})
+          </p>
+        ))}
+        <div className="flex flex-col gap-3 max-w-xs mx-auto">
+          <Link to={`/matches/${id}`} className="bg-white text-ink-950 px-5 py-3 rounded-xl font-semibold">
+            {tiedKO ? 'Enter the super over' : 'Match page & player of the match'}
+          </Link>
+          {status === 'COMPLETED' && (
+            <Button variant="secondary" loading={sending} onClick={() => undo()}><Undo2 className="w-4 h-4" /> Undo last ball</Button>
+          )}
+          <Link to={`/tournaments/${match.tournament}`} className="text-ink-400 underline">Back to tournament</Link>
+        </div>
+      </div>
+    </Shell>
+  }
+
+  const creaseReady = !!(inn.striker && inn.non_striker && inn.bowler)
+  const canBowl = creaseReady && !sending && !inn.is_completed
+  const striker = batters.find((b) => b.id === inn.striker)
+  const nonStriker = batters.find((b) => b.id === inn.non_striker)
+  const bowlerRow = bowlers.find((b) => b.id === inn.bowler)
+  const name = (pid: string | null) => [...(batting?.players ?? []), ...(bowling?.players ?? [])].find((p) => p.id === pid)?.name
+  const chase = chaseInfo(inn, state.target, state.overs)
+  const balls = oversToBalls(inn.total_overs)
+
+  async function send(input: BallInput) {
+    const queued: QueuedAction = { kind: 'ball', input, innings: inn.innings_number, expected: bundle.balls.length }
+    if (queue.length || !navigator.onLine) return enqueue(queued) // keep strict order
+    setSending(true)
+    try {
+      const res = await api.post<{ state: LiveState; events: BallEvents }>(`/matches/${id}/ball/`, {
+        ...input, expected_sequence: bundle.balls.length,
+      })
+      setServerState(res.data.state)
+      const ev = res.data.events
+      if (ev.match_complete) toast.success('Match finished!')
+      else if (ev.innings_complete) toast.success('Innings over. Pick the openers for the chase.')
+      else if (ev.over_complete) toast('Over complete — choose the next bowler', { icon: '🔁' })
+    } catch (err: any) {
+      if (isNetworkError(err)) enqueue(queued)
+      else if (err?.response?.status === 409) {
+        toast('Score was updated on another device — refreshed.', { icon: '🔄' })
+        await load()
+      } else toast.error(apiError(err, 'Ball not saved.'))
+    } finally {
+      setSending(false)
+    }
+  }
+
+  async function setCrease(body: Extract<QueuedAction, { kind: 'crease' }>['body']) {
+    if (queue.length || !navigator.onLine) {
+      enqueue({ kind: 'crease', body })
+      return true
+    }
+    setSending(true)
+    try {
+      const res = await api.post<LiveState>(`/matches/${id}/crease/`, body)
+      setServerState(res.data)
+      return true
+    } catch (err) {
+      if (isNetworkError(err)) {
+        enqueue({ kind: 'crease', body })
+        return true
+      }
+      toast.error(apiError(err))
+      return false
+    } finally {
+      setSending(false)
+    }
+  }
+
+  async function rewind(ball: Ball) {
+    if (queue.length) {
+      toast.error('Sync or discard the balls saved on this phone first.')
+      return
+    }
+    if (!window.confirm(`Go back to ball ${ballPosition(ball)}? Every ball after it will be deleted.`)) return
+    setSending(true)
+    try {
+      const res = await api.post(`/matches/${id}/revert-ball/`, { ball_id: ball.id })
+      setServerState(res.data.state)
+      setShowHistory(false)
+      toast.success(`Removed ${res.data.removed} ball(s)`)
+    } catch (err) {
+      toast.error(apiError(err))
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const statusLine = chase
+    ? `Need ${chase.need} from ${chase.ballsLeft} ball${chase.ballsLeft === 1 ? '' : 's'} · RRR ${chase.rrr}`
+    : status === 'INNINGS_BREAK' && state.target
+      ? `Innings break · target ${state.target}`
+      : `CRR ${runRate(inn.total_runs, balls)} · ${state.overs} overs`
 
   return (
-    <div className="h-screen w-screen bg-ink-950 text-white flex flex-col overflow-hidden select-none font-display relative">
-      
-      {/* 1. HEADER */}
-      <header className="h-16 flex-shrink-0 bg-ink-900 border-b border-white/5 flex items-center justify-between px-6 z-20">
-        <div className="flex items-center gap-6">
-           <button onClick={() => navigate(`/matches/${id}`)} className="p-2 -ml-2 text-ink-500 hover:text-white transition-colors">
-              <ArrowLeft className="w-5 h-5" />
-           </button>
-           <div className="flex items-center gap-4">
-              <div className="px-3 py-1 rounded-lg bg-white/5 border border-white/10">
-                 <p className="text-[10px] text-ink-500 font-black uppercase tracking-widest">{battingTeam?.name} batting</p>
-                 <p className="text-xl font-black text-neon-cyan leading-none">{currentInnings?.total_runs}<span className="text-ink-500 text-sm">/{currentInnings?.total_wickets}</span></p>
-              </div>
-              <div className="text-[10px] text-ink-600 font-bold uppercase tracking-widest leading-relaxed">
-                 {currentInnings?.total_overs} Overs Logged<br />
-                 {target ? `Target: ${target}` : 'First Innings'}
-              </div>
-           </div>
-        </div>
+    <Shell id={id!} title={`${batting?.name} batting`} right={
+      <span className={`flex items-center gap-1 text-xs ${connected ? 'text-emerald-400' : 'text-amber-400'}`} title={connected ? 'Live updates on' : 'Reconnecting'}>
+        {connected ? <Wifi className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
+      </span>
+    }>
+      {queue.length > 0 && (
+        <section className="mx-4 mt-3 rounded-2xl border border-amber-400/40 bg-amber-400/10 p-3 text-sm text-amber-100 space-y-2">
+          <p className="flex items-center gap-2 font-semibold">
+            <CloudOff className="w-4 h-4" /> {queue.length} {queue.length === 1 ? 'entry' : 'entries'} saved on this phone, not yet synced
+          </p>
+          <p className="text-amber-200/80">Keep scoring. They upload automatically when the signal is back.</p>
+          <div className="flex gap-2">
+            <Button size="sm" variant="amber" loading={syncing} onClick={flush}>Sync now</Button>
+            <Button size="sm" variant="ghost" onClick={() => {
+              if (!window.confirm(`Throw away ${queue.length} unsynced ${queue.length === 1 ? 'entry' : 'entries'}? This can't be undone.`)) return
+              saveQueue(id!, [])
+              setQueue([])
+            }}>Discard</Button>
+          </div>
+        </section>
+      )}
+      {inn.is_completed && queue.length > 0 && (
+        <p className="mx-4 mt-3 rounded-2xl bg-white/5 p-3 text-sm text-ink-300">
+          The innings is over. Get back online so the saved balls sync, then start the next innings.
+        </p>
+      )}
 
-        <div className="flex items-center gap-3">
-           <button 
-             onClick={() => setShowHistory(!showHistory)}
-             className={`flex items-center gap-2 px-4 py-2 rounded-xl border transition-all text-[10px] font-black uppercase tracking-widest ${showHistory ? 'bg-neon-cyan text-ink-950 border-neon-cyan' : 'bg-white/5 border-white/5 text-ink-400 hover:text-white'}`}
-           >
-              <History className="w-3.5 h-3.5" /> {showHistory ? 'Close Timeline' : 'Match Timeline'}
-           </button>
-           <button onClick={downloadLogs} className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white/5 border border-white/5 text-ink-400 hover:text-white transition-all text-[10px] font-black uppercase tracking-widest">
-              <Download className="w-3.5 h-3.5" /> Export Logs
-           </button>
-           <div className="hidden sm:flex items-center gap-2 px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500">
-              <Zap className="w-3.5 h-3.5 fill-current" />
-              <span className="text-[10px] font-black uppercase tracking-widest">Terminal</span>
-           </div>
+      {/* Score */}
+      <section className="px-4 pt-4 pb-3 text-center">
+        <p className="text-5xl font-display font-bold tabular-nums">{inn.total_runs}/{inn.total_wickets}</p>
+        <p className="text-ink-400 mt-1 tabular-nums">{inn.total_overs} / {state.overs} overs</p>
+        <p className="text-sm mt-1 text-neon-amber">{statusLine}</p>
+        {bundle.free_hit_next && <p className="inline-block mt-2 px-3 py-1 rounded-full bg-amber-400 text-ink-950 text-sm font-bold">FREE HIT</p>}
+      </section>
+
+      {/* Crease */}
+      <section className="mx-4 grid grid-cols-2 gap-2">
+        {(['striker', 'non_striker'] as const).map((slot) => {
+          const row = slot === 'striker' ? striker : nonStriker
+          return (
+            <button key={slot} onClick={() => setPicker(slot)}
+              className={`rounded-2xl p-3 text-left border-2 transition ${inn[slot] ? (slot === 'striker' ? 'border-neon-cyan bg-neon-cyan/10' : 'border-white/15 bg-white/5') : 'border-dashed border-amber-400/60 bg-amber-400/5'}`}>
+              <p className="text-xs text-ink-400">{SLOT_LABEL[slot]}{slot === 'striker' ? ' 🏏' : ''}</p>
+              <p className="font-semibold truncate">{name(inn[slot]) ?? 'Tap to choose'}</p>
+              {row && <p className="text-sm text-ink-300 tabular-nums">{row.runs} ({row.balls})</p>}
+            </button>
+          )
+        })}
+        <button onClick={() => setPicker('bowler')}
+          className={`col-span-2 rounded-2xl p-3 text-left border-2 flex justify-between items-center ${inn.bowler ? 'border-rose-400/50 bg-rose-500/10' : 'border-dashed border-amber-400/60 bg-amber-400/5'}`}>
+          <span>
+            <span className="block text-xs text-ink-400">Bowler</span>
+            <span className="font-semibold">{name(inn.bowler) ?? 'Tap to choose'}</span>
+          </span>
+          {bowlerRow && <span className="text-sm text-ink-300 tabular-nums">{bowlerRow.oversText}-{bowlerRow.maidens}-{bowlerRow.runs}-{bowlerRow.wickets}</span>}
+        </button>
+      </section>
+
+      {/* This over */}
+      <section className="mx-4 mt-3 flex items-center gap-2">
+        <span className="text-xs text-ink-500 shrink-0 w-24">{overLabel}</span>
+        <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
+          {overBalls.length === 0 && <span className="text-sm text-ink-600">No balls yet</span>}
+          {overBalls.map((b) => (
+            <span key={b.id} className={`shrink-0 min-w-9 h-9 px-1.5 rounded-full flex items-center justify-center text-xs font-bold ${BALL_TONE_CLASS[ballTone(b)]}`}>{ballLabel(b)}</span>
+          ))}
         </div>
+      </section>
+
+      {/* Pad */}
+      <section className="p-4 space-y-2">
+        <div className="grid grid-cols-4 gap-2">
+          {[0, 1, 2, 3].map((r) => (
+            <PadButton key={r} disabled={!canBowl} onClick={() => send({ runs: r })}>
+              <span className="text-2xl">{r === 0 ? '•' : r}</span><span className="text-[11px] text-ink-400">{r === 0 ? 'dot' : r === 1 ? 'single' : 'runs'}</span>
+            </PadButton>
+          ))}
+          <PadButton disabled={!canBowl} onClick={() => send({ runs: 4 })} className="bg-emerald-600/20 border-emerald-500/40">
+            <span className="text-2xl">4</span><span className="text-[11px] text-emerald-300">four</span>
+          </PadButton>
+          <PadButton disabled={!canBowl} onClick={() => send({ runs: 6 })} className="bg-violet-600/20 border-violet-500/40">
+            <span className="text-2xl">6</span><span className="text-[11px] text-violet-300">six</span>
+          </PadButton>
+          <PadButton disabled={!canBowl} onClick={() => send({ runs: 5 })}>
+            <span className="text-2xl">5</span><span className="text-[11px] text-ink-400">runs</span>
+          </PadButton>
+          <PadButton disabled={!canBowl} onClick={() => setShowWicket(true)} className="bg-rose-600 border-rose-500 text-white">
+            <span className="text-xl font-bold">OUT</span>
+          </PadButton>
+        </div>
+        <div className="grid grid-cols-4 gap-2">
+          {(Object.keys(EXTRA_LABEL) as ExtraType[]).map((x) => (
+            <PadButton key={x} small disabled={!canBowl} onClick={() => setExtra(x)} className="bg-amber-400/10 border-amber-400/30 text-amber-200">
+              {EXTRA_LABEL[x]}
+            </PadButton>
+          ))}
+        </div>
+        <div className="grid grid-cols-3 gap-2 pt-1">
+          <PadButton small disabled={sending || bundle.balls.length === 0 && inn.innings_number === 1} onClick={undo}>
+            <Undo2 className="w-4 h-4" /> Undo
+          </PadButton>
+          <PadButton small disabled={sending || !inn.striker || !inn.non_striker} onClick={() => setCrease({ swap: true })}>
+            <ArrowLeftRight className="w-4 h-4" /> Swap ends
+          </PadButton>
+          <PadButton small onClick={() => setShowHistory(true)}>
+            <History className="w-4 h-4" /> Balls
+          </PadButton>
+        </div>
+      </section>
+
+      {/* Player picker */}
+      <Modal open={!!picker} onClose={() => setPicker(null)} title={picker ? `Choose ${SLOT_LABEL[picker].toLowerCase()}` : ''}>
+        {picker && (
+          <PlayerPicker
+            players={picker === 'bowler' ? bowling?.players ?? [] : batting?.players ?? []}
+            current={inn[picker]}
+            disabled={(p) => {
+              if (picker === 'bowler') {
+                const quota = state.tournament.max_overs_per_bowler
+                const row = bowlers.find((b) => b.id === p.id)
+                if (p.id === lastOverBowler && (bowling?.players.length ?? 0) > 1) return 'Bowled the last over'
+                if (quota && row && row.legalBalls >= quota * 6 && derived.legal % 6 === 0) return `Bowled ${quota} over(s)`
+                return null
+              }
+              if (out.has(p.id)) return 'Out'
+              const other = picker === 'striker' ? inn.non_striker : inn.striker
+              if (p.id === other) return 'At the other end'
+              return null
+            }}
+            detail={(p) => {
+              if (picker === 'bowler') {
+                const r = bowlers.find((b) => b.id === p.id)
+                return r ? `${r.oversText} ov · ${r.runs} runs · ${r.wickets} wkt` : 'Not bowled yet'
+              }
+              const r = batters.find((b) => b.id === p.id)
+              return r && r.balls ? `${r.runs} (${r.balls})` : 'Yet to bat'
+            }}
+            onPick={async (p) => { if (await setCrease({ [`${picker}_id`]: p.id })) setPicker(null) }}
+            busy={sending}
+          />
+        )}
+      </Modal>
+
+      {/* Extras */}
+      <Modal open={!!extra} onClose={() => setExtra(null)} title={extra ? EXTRA_LABEL[extra] : ''} size="sm">
+        {extra && <ExtrasForm extra={extra} busy={sending} onSubmit={(input) => { setExtra(null); send(input) }} />}
+      </Modal>
+
+      {/* Wicket */}
+      <Modal open={showWicket} onClose={() => setShowWicket(false)} title="Wicket" size="lg">
+        {showWicket && (
+          <WicketForm
+            striker={inn.striker!} nonStriker={inn.non_striker!} name={name}
+            fielders={bowling?.players ?? []} bowlerId={inn.bowler} freeHit={bundle.free_hit_next} busy={sending}
+            onSubmit={(input) => { setShowWicket(false); send(input) }}
+          />
+        )}
+      </Modal>
+
+      {/* History */}
+      <Modal open={showHistory} onClose={() => setShowHistory(false)} title={`This innings (${bundle.balls.length} balls)`} size="lg">
+        {bundle.balls.length === 0 ? <p className="text-ink-500">No balls yet.</p> : (
+          <ul className="divide-y divide-white/5">
+            {[...bundle.balls].reverse().map((b, i) => (
+              <li key={b.id} className="py-2.5 flex items-center gap-3">
+                <span className="w-10 text-xs text-ink-500 tabular-nums">{ballPosition(b)}</span>
+                <span className={`min-w-9 h-9 px-1.5 rounded-full flex items-center justify-center text-xs font-bold ${BALL_TONE_CLASS[ballTone(b)]}`}>{ballLabel(b)}</span>
+                <span className="flex-1 text-sm min-w-0 truncate">
+                  {name(b.bowler)} to {name(b.striker)}
+                  {b.is_wicket && <span className="text-rose-300"> · {name(b.dismissed_player)} {WICKET_LABEL[b.wicket_type ?? '']?.toLowerCase()}</span>}
+                </span>
+                {i > 0 && !b.id.startsWith('local-') && <button onClick={() => rewind(b)} className="text-xs text-neon-cyan px-2 py-1.5 rounded-lg bg-neon-cyan/10 shrink-0">Back to here</button>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Modal>
+    </Shell>
+  )
+}
+
+function Shell({ id, title, right, children }: { id: string; title: string; right?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <div className="min-h-screen bg-ink-950 text-white">
+      <header className="sticky top-0 z-40 h-14 bg-ink-900/95 backdrop-blur border-b border-white/5 flex items-center gap-3 px-3">
+        <Link to={`/matches/${id}`} aria-label="Back to match" className="p-2 rounded-lg hover:bg-white/5"><ArrowLeft className="w-5 h-5" /></Link>
+        <Radio className="w-4 h-4 text-live" />
+        <p className="font-semibold truncate flex-1">{title}</p>
+        {right}
       </header>
+      <div className="max-w-lg mx-auto pb-6">{children}</div>
+    </div>
+  )
+}
 
-      {/* 2. CONSOLE */}
-      <main className="flex-1 flex min-h-0 bg-black/20 relative">
-         
-         {/* LEFT: SQUAD MANAGER */}
-         <div className="flex-1 flex flex-col border-r border-white/5 overflow-hidden">
-            
-            {/* Batting Flow */}
-            <div className="flex-[3] flex flex-col min-h-0 p-4 space-y-4">
-               
-               {/* Droppable Crease */}
-               <div className="grid grid-cols-2 gap-4">
-                  <div 
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => onDrop(e, 'striker')}
-                    onClick={() => setStriker('')}
-                    className={`h-24 rounded-[2rem] border-2 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${striker ? 'bg-neon-cyan text-ink-950 border-neon-cyan shadow-glow-cyan' : 'bg-white/[.02] border-white/10 border-dashed text-ink-600'}`}
-                  >
-                     <p className="text-[9px] font-black uppercase tracking-[.2em]">{striker ? 'Striker' : 'Drop Striker Here'}</p>
-                     <p className="text-sm font-black uppercase">{battingPlayers.find(p => p.id === striker)?.name || 'Empty'}</p>
-                     {striker && <UserCheck className="w-4 h-4 mt-1 opacity-50" />}
-                  </div>
-                  <div 
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => onDrop(e, 'nonStriker')}
-                    onClick={() => setNonStriker('')}
-                    className={`h-24 rounded-[2rem] border-2 flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${nonStriker ? 'bg-white/10 text-white border-white/40 shadow-xl' : 'bg-white/[.02] border-white/10 border-dashed text-ink-600'}`}
-                  >
-                     <p className="text-[9px] font-black uppercase tracking-[.2em]">{nonStriker ? 'Non-Striker' : 'Drop Non-Striker Here'}</p>
-                     <p className="text-sm font-black uppercase">{battingPlayers.find(p => p.id === nonStriker)?.name || 'Empty'}</p>
-                     {nonStriker && <Users className="w-4 h-4 mt-1 opacity-50" />}
-                  </div>
-               </div>
+function PadButton({ children, onClick, disabled, className = '', small }: {
+  children: React.ReactNode; onClick: () => void; disabled?: boolean; className?: string; small?: boolean
+}) {
+  return (
+    <button onClick={onClick} disabled={disabled}
+      className={`${small ? 'h-12 text-sm' : 'h-16'} rounded-2xl border border-white/10 bg-white/5 font-bold flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-30 disabled:active:scale-100 ${small ? 'flex-row gap-1.5' : ''} ${className}`}>
+      {children}
+    </button>
+  )
+}
 
-               {/* Dugout & Pavilion */}
-               <div className="flex-1 flex gap-4 min-h-0">
-                  {/* Dugout: Available */}
-                  <div className="flex-[2] flex flex-col min-h-0">
-                     <h3 className="text-[10px] font-black text-ink-500 uppercase tracking-[.25em] mb-3 flex items-center gap-2 ml-2">
-                        <Layout className="w-3 h-3" /> The Dugout
-                     </h3>
-                     <div className="flex-1 overflow-y-auto grid grid-cols-2 lg:grid-cols-3 gap-2 pr-2 custom-scrollbar">
-                        {availableBatters.map(p => (
-                          <div 
-                            key={p.id}
-                            draggable
-                            onDragStart={(e) => onDragStart(e, p.id)}
-                            className="h-12 rounded-xl bg-white/5 border border-white/5 hover:border-white/20 transition-all p-3 flex items-center justify-between cursor-grab active:cursor-grabbing group"
-                          >
-                             <span className="text-[10px] font-black uppercase truncate">{p.name}</span>
-                             <Users className="w-3 h-3 text-ink-700 group-hover:text-white" />
-                          </div>
-                        ))}
-                     </div>
-                  </div>
+function PlayerPicker({ players, current, disabled, detail, onPick, busy }: {
+  players: Player[]; current: string | null; disabled: (p: Player) => string | null
+  detail: (p: Player) => string; onPick: (p: Player) => void; busy: boolean
+}) {
+  return (
+    <ul className="space-y-2">
+      {players.map((p) => {
+        const reason = disabled(p)
+        return (
+          <li key={p.id}>
+            <button disabled={!!reason || busy} onClick={() => onPick(p)}
+              className={`w-full text-left rounded-xl px-4 py-3 border transition flex justify-between items-center gap-3 disabled:opacity-40 ${p.id === current ? 'border-neon-cyan bg-neon-cyan/10' : 'border-white/10 hover:border-white/30'}`}>
+              <span className="font-medium">{p.name}</span>
+              <span className="text-xs text-ink-400 text-right">{reason ?? detail(p)}</span>
+            </button>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
 
-                  {/* Pavilion: Out */}
-                  <div className="flex-1 flex flex-col min-h-0 border-l border-white/5 pl-4">
-                     <h3 className="text-[10px] font-black text-rose-500 uppercase tracking-[.25em] mb-3 flex items-center gap-2">
-                        <LogOut className="w-3 h-3" /> Pavilion
-                     </h3>
-                     <div className="flex-1 overflow-y-auto space-y-2 pr-2 custom-scrollbar">
-                        {outBatters.map(p => (
-                          <div key={p.id} className="h-10 rounded-xl bg-rose-500/5 border border-rose-500/20 px-3 flex items-center gap-2 opacity-60">
-                             <UserMinus className="w-3 h-3 text-rose-500" />
-                             <span className="text-[9px] font-bold uppercase text-rose-300 line-through">{p.name}</span>
-                          </div>
-                        ))}
-                        {outBatters.length === 0 && <p className="text-[9px] text-ink-800 font-bold uppercase text-center mt-8 italic">No wickets yet</p>}
-                     </div>
-                  </div>
-               </div>
-            </div>
+function RunChooser({ value, onChange, max = 6, label }: { value: number; onChange: (n: number) => void; max?: number; label: string }) {
+  return (
+    <div>
+      <p className="text-sm text-ink-300 mb-2">{label}</p>
+      <div className="grid grid-cols-4 gap-2">
+        {Array.from({ length: max + 1 }, (_, n) => (
+          <button key={n} type="button" onClick={() => onChange(n)}
+            className={`h-12 rounded-xl border font-bold ${value === n ? 'border-neon-cyan bg-neon-cyan/15' : 'border-white/10'}`}>{n}</button>
+        ))}
+      </div>
+    </div>
+  )
+}
 
-            {/* Bowling Attack */}
-            <div className="flex-[2] border-t border-white/5 p-4 flex flex-col min-h-0 bg-ink-900/10">
-               <div className="flex justify-between items-center mb-3 ml-2">
-                  <h3 className="text-[10px] font-black text-rose-500 uppercase tracking-[.25em] flex items-center gap-2">
-                    <Target className="w-3.5 h-3.5" /> Active Attack
-                  </h3>
-                  {bowler && <button onClick={() => setBowler('')} className="text-[9px] font-bold text-ink-600 hover:text-white uppercase tracking-widest transition-colors">Clear Bowler</button>}
-               </div>
-               <div 
-                 onDragOver={(e) => e.preventDefault()}
-                 onDrop={(e) => onDrop(e, 'bowler')}
-                 className="flex-1 overflow-y-auto grid grid-cols-2 lg:grid-cols-4 gap-2 pr-2 custom-scrollbar"
-               >
-                  {bowlingPlayers.map(p => {
-                    const s = bowlerStats[p.id] || { oversText: '0.0', wickets: 0, runs: 0 }
-                    const isActive = bowler === p.id
-                    return (
-                      <div 
-                        key={p.id} 
-                        draggable
-                        onDragStart={(e) => onDragStart(e, p.id)}
-                        onClick={() => setBowler(isActive ? '' : p.id)}
-                        className={`h-16 rounded-2xl border-2 transition-all p-3 flex flex-col justify-between cursor-pointer ${
-                          isActive ? 'bg-rose-600 text-white border-rose-400 shadow-glow-rose' :
-                          'bg-white/5 text-ink-500 border-white/5 hover:border-white/10'
-                        }`}
-                      >
-                         <p className="text-[10px] font-black uppercase truncate leading-none">{p.name}</p>
-                         <div className="flex justify-between items-end opacity-70">
-                            <span className="text-[9px] font-mono font-bold">{s.oversText} Ov</span>
-                            <span className="text-[10px] font-black">{s.wickets}/{s.runs}</span>
-                         </div>
-                      </div>
-                    )
-                  })}
-               </div>
-            </div>
-         </div>
-
-         {/* RIGHT: SCORING PAD */}
-         <div className="w-[360px] lg:w-[500px] flex flex-col bg-ink-900/60 p-4 space-y-4">
-            
-            {/* OVER LOG */}
-            <div className="glass rounded-[2rem] p-6 border border-white/5 shadow-inner">
-               <div className="flex justify-between items-baseline mb-4">
-                  <p className="text-[10px] text-ink-600 font-black uppercase tracking-[.25em]">Session Progression</p>
-                  <button onClick={swapStrike} className="text-[9px] text-neon-cyan font-black uppercase tracking-widest flex items-center gap-1.5 hover:text-white transition-colors">
-                     <RotateCcw className="w-3 h-3" /> Swap Strike
-                  </button>
-               </div>
-               <div className="flex gap-2.5 overflow-x-auto pb-2 scroll-hide">
-                  {currentOverBalls.length === 0 && (
-                    <div className="flex items-center gap-3 py-2 text-ink-700 animate-pulse">
-                       <Coffee className="w-4 h-4" />
-                       <span className="text-[10px] font-black uppercase tracking-widest">New Over protocol starting...</span>
-                    </div>
-                  )}
-                  {currentOverBalls.map((b, i) => (
-                    <div key={i} className={`w-12 h-12 rounded-full shrink-0 flex items-center justify-center text-xs font-black border border-white/5 shadow-lg ${ballColor(b)}`}>
-                       {ballDisplay(b)}
-                    </div>
-                  ))}
-               </div>
-            </div>
-
-            {/* ACTION PAD */}
-            <div className="flex-1 flex flex-col gap-4">
-               <div className="flex-1 grid grid-cols-3 gap-4">
-                  {[0, 1, 2, 3, 4, 6].map(r => (
-                    <button
-                      key={r}
-                      disabled={submitting || !bowler || !striker}
-                      onClick={() => recordBall(r)}
-                      className={`rounded-[2.5rem] border-2 transition-all active:scale-90 flex flex-col items-center justify-center gap-1 disabled:opacity-10 ${
-                        r === 6 ? 'bg-purple-600/10 border-purple-500/40 text-purple-400' :
-                        r === 4 ? 'bg-emerald-600/10 border-emerald-500/40 text-emerald-400' :
-                        'bg-white/5 border-white/5 text-white hover:bg-white/10'
-                      }`}
-                    >
-                       <span className="text-5xl font-black">{r}</span>
-                       <span className="text-[10px] font-black uppercase tracking-widest opacity-40">{r === 0 ? 'Dot' : r === 1 ? 'Single' : 'Runs'}</span>
-                    </button>
-                  ))}
-               </div>
-
-               <div className="grid grid-cols-2 gap-4 h-24">
-                  <button onClick={() => recordBall(0, { is_wide: true })} disabled={submitting || !bowler} className="rounded-[1.5rem] bg-amber-500/10 border-2 border-amber-500/20 text-amber-500 font-black uppercase tracking-widest text-[11px] hover:bg-amber-500/20 transition-all">WIDE (+1)</button>
-                  <button onClick={() => recordBall(0, { is_noball: true })} disabled={submitting || !bowler} className="rounded-[1.5rem] bg-amber-500/10 border-2 border-amber-500/20 text-amber-500 font-black uppercase tracking-widest text-[11px] hover:bg-amber-500/20 transition-all">NO BALL (+1)</button>
-               </div>
-
-               <button 
-                 onClick={() => { setDismissedPlayer(striker); setShowWicket(true) }} 
-                 disabled={submitting || !bowler || !striker}
-                 className="h-24 rounded-[3rem] bg-rose-600 border-2 border-rose-400 text-white font-black uppercase tracking-[.4em] text-xl shadow-glow-rose/40 active:scale-95 transition-all flex items-center justify-center gap-4"
-               >
-                 <UserMinus className="w-6 h-6 fill-current" /> DISMISSAL
-               </button>
-            </div>
-         </div>
-
-         {/* ─── TIMELINE SIDEBAR (Animated) ─── */}
-         <div className={`absolute top-0 right-0 h-full w-[360px] bg-ink-900 border-l border-white/10 shadow-2xl transition-transform duration-500 z-50 flex flex-col ${showHistory ? 'translate-x-0' : 'translate-x-full'}`}>
-            <div className="p-6 border-b border-white/5 flex justify-between items-center bg-black/20">
-               <div className="flex items-center gap-3">
-                  <History className="w-5 h-5 text-neon-cyan" />
-                  <h3 className="text-sm font-black uppercase tracking-widest">Match History</h3>
-               </div>
-               <button onClick={() => setShowHistory(false)} className="p-2 text-ink-500 hover:text-white"><X className="w-5 h-5" /></button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-4 space-y-3 custom-scrollbar">
-               {balls.slice().reverse().map((b, i) => (
-                 <div key={b.id} className="glass p-4 rounded-2xl border border-white/5 group hover:border-neon-cyan/30 transition-all">
-                    <div className="flex justify-between items-start mb-2">
-                       <span className="text-[10px] font-black text-ink-500 uppercase tracking-widest">Over {b.over_number}.{b.ball_number || 'X'}</span>
-                       <div className={`w-8 h-8 rounded-full flex items-center justify-center text-[10px] font-black ${ballColor(b)}`}>
-                          {ballDisplay(b)}
-                       </div>
-                    </div>
-                    <div className="text-[11px] text-white font-bold uppercase tracking-tight">
-                       {Array.isArray(state.teams) ? state.teams.flatMap(t => t.players || []).find(p => p.id === b.bowler)?.name : 'Unknown Bowler'} → {Array.isArray(state.teams) ? state.teams.flatMap(t => t.players || []).find(p => p.id === b.striker)?.name : 'Unknown Striker'}
-                    </div>
-                    <div className="mt-3 pt-3 border-t border-white/[.04] flex justify-between items-center">
-                       <button 
-                         onClick={() => revertToBall(b.id)}
-                         className="flex items-center gap-1.5 text-[9px] font-black text-neon-cyan uppercase tracking-widest opacity-0 group-hover:opacity-100 transition-all"
-                       >
-                          <Undo2 className="w-3 h-3" /> Revert to this point
-                       </button>
-                       {b.is_wicket && <span className="text-[9px] font-black text-rose-500 uppercase tracking-widest">Wicket Logged</span>}
-                    </div>
-                 </div>
-               ))}
-               {balls.length === 0 && (
-                 <div className="h-full flex flex-col items-center justify-center text-center p-8 opacity-20">
-                    <History className="w-12 h-12 mb-4" />
-                    <p className="text-xs font-bold uppercase tracking-widest">No protocol records found for this session</p>
-                 </div>
-               )}
-            </div>
-         </div>
-      </main>
-
-      {/* 3. DISMISSAL OVERLAY */}
-      {showWicket && (
-        <div className="absolute inset-0 z-[100] bg-ink-950/98 backdrop-blur-2xl flex items-center justify-center p-6">
-           <div className="max-w-2xl w-full space-y-12 animate-rise">
-              <div className="text-center">
-                 <div className="w-20 h-20 rounded-full bg-rose-600/10 border border-rose-600/20 flex items-center justify-center mx-auto mb-6 shadow-glow-rose/10">
-                    <UserMinus className="w-10 h-10 text-rose-500" />
-                 </div>
-                 <h2 className="text-3xl font-black uppercase tracking-[.2em] text-white">Record Wicket</h2>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-12">
-                 <div className="space-y-6">
-                    <label className="text-[10px] font-black text-ink-500 uppercase tracking-widest block border-b border-white/5 pb-2">Identify Victim</label>
-                    <div className="grid grid-cols-1 gap-3">
-                       {[{id: striker, label: 'Current Striker'}, {id: nonStriker, label: 'Non-Striker'}].map(p => {
-                         const name = battingPlayers.find(bp => bp.id === p.id)?.name
-                         if(!p.id) return null
-                         return (
-                          <button key={p.id} onClick={() => setDismissedPlayer(p.id)} className={`h-20 rounded-3xl border-2 font-black uppercase text-sm transition-all text-left px-6 relative overflow-hidden group ${dismissedPlayer === p.id ? 'bg-rose-600 border-rose-400 text-white' : 'bg-white/5 border-white/5 text-ink-500'}`}>
-                             {name} <span className="block text-[9px] opacity-60 tracking-widest mt-1">{p.label}</span>
-                             <UserMinus className="absolute right-4 top-1/2 -translate-y-1/2 w-8 h-8 opacity-5" />
-                          </button>
-                        )
-                       })}
-                    </div>
-                 </div>
-
-                 <div className="space-y-6">
-                    <label className="text-[10px] font-black text-ink-500 uppercase tracking-widest block border-b border-white/5 pb-2">Dismissal Mode</label>
-                    <div className="grid grid-cols-2 gap-2">
-                       {['BOWLED', 'CAUGHT', 'RUN_OUT', 'LBW', 'STUMPED', 'HIT_WICKET'].map(t => (
-                         <button key={t} onClick={() => setWicketType(t)} className={`h-14 rounded-2xl border font-black uppercase text-[10px] tracking-widest transition-all ${wicketType === t ? 'bg-white text-ink-950 shadow-glow-white' : 'bg-white/5 border-white/5 text-ink-600 hover:text-white'}`}>
-                            {t.replace('_', ' ')}
-                         </button>
-                       ))}
-                    </div>
-                 </div>
-              </div>
-
-              {['CAUGHT', 'RUN_OUT', 'STUMPED'].includes(wicketType) && (
-                <div className="space-y-4 animate-in slide-in-from-bottom-4">
-                   <label className="text-[10px] font-black text-rose-400 uppercase tracking-widest block ml-2">Assisting Fielder Required</label>
-                   <div className="flex gap-2 overflow-x-auto pb-4 custom-scrollbar">
-                      {bowlingPlayers.map(p => (
-                        <button key={p.id} onClick={() => setFielder(p.id)} className={`h-14 px-8 rounded-2xl border-2 shrink-0 font-black uppercase text-[11px] tracking-widest transition-all ${fielder === p.id ? 'bg-emerald-500 border-emerald-400 text-white' : 'bg-white/5 border-white/5 text-ink-500'}`}>
-                           {p.name}
-                        </button>
-                      ))}
-                   </div>
-                </div>
-              )}
-
-              <div className="flex gap-6 pt-8 border-t border-white/5">
-                 <button onClick={() => setShowWicket(false)} className="flex-1 h-16 rounded-3xl bg-white/5 text-ink-500 font-black uppercase tracking-widest text-xs hover:bg-white/10 transition-all">Abort Action</button>
-                 <button onClick={recordWicket} className="flex-[2] h-16 rounded-3xl bg-rose-600 text-white font-black uppercase tracking-widest text-xs shadow-glow-rose/30 hover:bg-rose-500 active:scale-95 transition-all">Confirm Dismissal</button>
-              </div>
-           </div>
+function ExtrasForm({ extra, busy, onSubmit }: { extra: ExtraType; busy: boolean; onSubmit: (b: BallInput) => void }) {
+  const [runs, setRuns] = useState(extra === 'BYE' || extra === 'LEG_BYE' ? 1 : 0)
+  const [nbKind, setNbKind] = useState<'BAT' | 'BYE' | 'LEG_BYE'>('BAT')
+  const total = runs + (extra === 'WIDE' || extra === 'NO_BALL' ? 1 : 0)
+  const label = {
+    WIDE: 'Extra runs taken (or 4 if it went to the boundary)',
+    NO_BALL: 'Runs scored off the delivery',
+    BYE: 'Byes run',
+    LEG_BYE: 'Leg-byes run',
+  }[extra]
+  return (
+    <div className="space-y-5">
+      <RunChooser value={runs} onChange={setRuns} label={label} max={extra === 'NO_BALL' ? 6 : 5} />
+      {extra === 'NO_BALL' && runs > 0 && (
+        <div className="grid grid-cols-3 gap-2">
+          {([['BAT', 'Off the bat'], ['BYE', 'Byes'], ['LEG_BYE', 'Leg-byes']] as const).map(([k, l]) => (
+            <button key={k} type="button" onClick={() => setNbKind(k)}
+              className={`h-11 rounded-xl border text-sm ${nbKind === k ? 'border-neon-cyan bg-neon-cyan/15' : 'border-white/10'}`}>{l}</button>
+          ))}
         </div>
       )}
+      <Button size="lg" className="w-full" loading={busy} disabled={(extra === 'BYE' || extra === 'LEG_BYE') && runs === 0}
+        onClick={() => onSubmit({
+          runs, extra_type: extra, noball_extra: extra === 'NO_BALL' && nbKind !== 'BAT' ? nbKind : null,
+        })}>
+        Add {total} run{total === 1 ? '' : 's'}
+      </Button>
+      {extra === 'NO_BALL' && <p className="text-xs text-ink-500">The next ball will be a free hit.</p>}
+    </div>
+  )
+}
+
+const WICKETS: { type: WicketType; strikerOnly: boolean; fielder: 'required' | 'optional' | 'none'; on: ('LEGAL' | 'WIDE' | 'NO_BALL')[] }[] = [
+  { type: 'BOWLED', strikerOnly: true, fielder: 'none', on: ['LEGAL'] },
+  { type: 'CAUGHT', strikerOnly: true, fielder: 'required', on: ['LEGAL'] },
+  { type: 'LBW', strikerOnly: true, fielder: 'none', on: ['LEGAL'] },
+  { type: 'RUN_OUT', strikerOnly: false, fielder: 'optional', on: ['LEGAL', 'WIDE', 'NO_BALL'] },
+  { type: 'STUMPED', strikerOnly: true, fielder: 'required', on: ['LEGAL', 'WIDE'] },
+  { type: 'HIT_WICKET', strikerOnly: true, fielder: 'none', on: ['LEGAL', 'WIDE'] },
+]
+
+function WicketForm({ striker, nonStriker, name, fielders, bowlerId, freeHit, busy, onSubmit }: {
+  striker: string; nonStriker: string; name: (id: string | null) => string | undefined
+  fielders: Player[]; bowlerId: string | null; freeHit: boolean; busy: boolean; onSubmit: (b: BallInput) => void
+}) {
+  const [type, setType] = useState<WicketType>(freeHit ? 'RUN_OUT' : 'BOWLED')
+  const [who, setWho] = useState(striker)
+  const [fielder, setFielder] = useState<string | null>(null)
+  const [delivery, setDelivery] = useState<'LEGAL' | 'WIDE' | 'NO_BALL'>('LEGAL')
+  const [runs, setRuns] = useState(0)
+  const rule = WICKETS.find((w) => w.type === type)!
+  const allowed = freeHit ? WICKETS.filter((w) => w.type === 'RUN_OUT') : WICKETS
+
+  const pickType = (t: WicketType) => {
+    setType(t)
+    const r = WICKETS.find((w) => w.type === t)!
+    if (r.strikerOnly) setWho(striker)
+    if (!r.on.includes(delivery)) setDelivery('LEGAL')
+    if (t !== 'RUN_OUT') setRuns(0)
+    if (r.fielder === 'none') setFielder(null)
+  }
+  const ready = rule.fielder !== 'required' || !!fielder
+
+  return (
+    <div className="space-y-5">
+      {freeHit && <p className="text-sm bg-amber-400/10 border border-amber-400/30 text-amber-200 rounded-xl px-3 py-2">Free hit — only a run out counts.</p>}
+      <div className="grid grid-cols-3 gap-2">
+        {allowed.map((w) => (
+          <button key={w.type} type="button" onClick={() => pickType(w.type)}
+            className={`h-12 rounded-xl border text-sm font-semibold ${type === w.type ? 'bg-rose-600 border-rose-500' : 'border-white/10'}`}>
+            {WICKET_LABEL[w.type]}
+          </button>
+        ))}
+      </div>
+
+      {!rule.strikerOnly && (
+        <div>
+          <p className="text-sm text-ink-300 mb-2">Who is out?</p>
+          <div className="grid grid-cols-2 gap-2">
+            {[striker, nonStriker].map((pid) => (
+              <button key={pid} type="button" onClick={() => setWho(pid)}
+                className={`h-12 rounded-xl border text-sm ${who === pid ? 'border-rose-400 bg-rose-500/15' : 'border-white/10'}`}>
+                {name(pid)}{pid === striker ? ' (striker)' : ''}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {rule.fielder !== 'none' && (
+        <div>
+          <p className="text-sm text-ink-300 mb-2">{type === 'CAUGHT' ? 'Caught by' : type === 'STUMPED' ? 'Wicket-keeper' : 'Fielder (optional)'}</p>
+          <div className="grid grid-cols-2 gap-2 max-h-48 overflow-y-auto">
+            {fielders.map((p) => (
+              <button key={p.id} type="button" onClick={() => setFielder(fielder === p.id ? null : p.id)}
+                className={`h-11 rounded-xl border text-sm truncate px-2 ${fielder === p.id ? 'border-emerald-400 bg-emerald-500/15' : 'border-white/10'}`}>
+                {p.name}{p.id === bowlerId ? ' (bowler)' : ''}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {rule.on.length > 1 && (
+        <div>
+          <p className="text-sm text-ink-300 mb-2">On which delivery?</p>
+          <div className="grid grid-cols-3 gap-2">
+            {rule.on.map((d) => (
+              <button key={d} type="button" onClick={() => setDelivery(d)}
+                className={`h-11 rounded-xl border text-sm ${delivery === d ? 'border-neon-cyan bg-neon-cyan/15' : 'border-white/10'}`}>
+                {d === 'LEGAL' ? 'Normal ball' : d === 'WIDE' ? 'Wide' : 'No-ball'}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {type === 'RUN_OUT' && <RunChooser value={runs} onChange={setRuns} max={4} label="Runs completed before the run out" />}
+
+      <Button size="lg" variant="danger" className="w-full" disabled={!ready} loading={busy}
+        onClick={() => onSubmit({
+          runs, is_wicket: true, wicket_type: type, dismissed_player_id: who, fielder_id: fielder,
+          extra_type: delivery === 'LEGAL' ? null : delivery,
+        })}>
+        {ready ? `${name(who)} is out` : 'Choose the fielder'}
+      </Button>
     </div>
   )
 }

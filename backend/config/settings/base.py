@@ -22,6 +22,7 @@ ALLOWED_HOSTS = config("DJANGO_ALLOWED_HOSTS", default="localhost,127.0.0.1", ca
 # ---------------------------------------------------------------------------
 
 INSTALLED_APPS = [
+    "daphne",  # ASGI server: `runserver` also serves WebSockets
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -29,6 +30,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     # Third-party
+    "channels",
     "rest_framework",
     "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
@@ -74,6 +76,20 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "config.wsgi.application"
+ASGI_APPLICATION = "config.asgi.application"
+
+# ---------------------------------------------------------------------------
+# Channels (live score push). Use Redis when running more than one process.
+# ---------------------------------------------------------------------------
+
+REDIS_URL = config("REDIS_URL", default="")
+CHANNEL_LAYERS = {
+    "default": (
+        {"BACKEND": "channels_redis.core.RedisChannelLayer", "CONFIG": {"hosts": [REDIS_URL]}}
+        if REDIS_URL
+        else {"BACKEND": "channels.layers.InMemoryChannelLayer"}
+    )
+}
 
 # ---------------------------------------------------------------------------
 # Database — default SQLite, overridden per environment
@@ -128,6 +144,29 @@ STORAGES = {
 GOOGLE_CLIENT_ID = config("GOOGLE_CLIENT_ID", default="")
 
 # ---------------------------------------------------------------------------
+# Email (password reset). Console backend prints emails in development.
+# ---------------------------------------------------------------------------
+
+EMAIL_BACKEND = config("EMAIL_BACKEND", default="django.core.mail.backends.console.EmailBackend")
+EMAIL_HOST = config("EMAIL_HOST", default="")
+EMAIL_PORT = config("EMAIL_PORT", default=587, cast=int)
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=True, cast=bool)
+DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="Gully Cricket <no-reply@localhost>")
+
+# Organizers must confirm their email before creating tournaments or being added as scorers.
+REQUIRE_EMAIL_VERIFICATION = config("REQUIRE_EMAIL_VERIFICATION", default=True, cast=bool)
+
+# Refresh token cookie (httpOnly, only sent to the auth endpoints).
+AUTH_REFRESH_COOKIE = "gc_refresh"
+AUTH_COOKIE_PATH = "/api/auth/"
+AUTH_COOKIE_SECURE = config("AUTH_COOKIE_SECURE", default=not DEBUG, cast=bool)
+
+# Public URL of the React app, used in emailed links.
+FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173").rstrip("/")
+
+# ---------------------------------------------------------------------------
 # Default primary key
 # ---------------------------------------------------------------------------
 
@@ -150,8 +189,13 @@ REST_FRAMEWORK = {
         "rest_framework.filters.OrderingFilter",
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
-    "PAGE_SIZE": 20,
+    "PAGE_SIZE": 50,
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": config("THROTTLE_AUTH", default="20/min"),
+        "public_register": config("THROTTLE_PUBLIC_REGISTER", default="10/hour"),
+        "verify_resend": config("THROTTLE_VERIFY_RESEND", default="5/hour"),
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -163,7 +207,7 @@ SIMPLE_JWT = {
         minutes=config("JWT_ACCESS_TOKEN_LIFETIME", default=60, cast=int)
     ),
     "REFRESH_TOKEN_LIFETIME": timedelta(
-        minutes=config("JWT_REFRESH_TOKEN_LIFETIME", default=1440, cast=int)
+        minutes=config("JWT_REFRESH_TOKEN_LIFETIME", default=10080, cast=int)
     ),
     "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
@@ -178,6 +222,7 @@ SIMPLE_JWT = {
 # CORS
 # ---------------------------------------------------------------------------
 
+CORS_ALLOW_CREDENTIALS = True  # the refresh cookie must reach /api/auth/ from the SPA
 CORS_ALLOWED_ORIGINS = config(
     "CORS_ALLOWED_ORIGINS",
     default="http://localhost:5173,http://127.0.0.1:5173",

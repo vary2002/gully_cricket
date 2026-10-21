@@ -1,33 +1,48 @@
-import { useEffect, useState, useCallback } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
-import api from '../services/api'
-import type { Tournament, Pool, Team, Match } from '../types'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import toast from 'react-hot-toast'
+import {
+  ArrowRight, CalendarClock, Copy, Download, ExternalLink, Pencil, Shuffle, Trash2, UserPlus, Users, X,
+} from 'lucide-react'
+import api, { apiError, downloadFile } from '../services/api'
+import type { Match, NextStep, Pool, PoolStandings, Team, Tournament } from '../types'
 import { Navbar } from '../components/layout/Navbar'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { Modal } from '../components/ui/Modal'
 import { PageLoader } from '../components/ui/Spinner'
-import {
-  Users, UserPlus, Trash2, 
-  PlayCircle, ArrowRight, Clock, Trophy
-} from 'lucide-react'
-import toast from 'react-hot-toast'
+import { MatchListItem } from '../components/tournament/MatchListItem'
+import { StandingsTable } from '../components/tournament/StandingsTable'
+import { Bracket } from '../components/tournament/Bracket'
+import { TournamentForm } from '../components/tournament/TournamentForm'
+import type { TournamentFormValues } from '../lib/tournamentForm'
+import { STAGE_LABEL, qualifiersPerPool } from '../lib/cricket'
+import { useLiveUpdates } from '../lib/live'
 
-interface StandingRow { pos: number; id: string; name: string; P: number; W: number; L: number; T: number; Pts: number; NRR: number }
-interface PoolStandings { pool: { id: string; name: string }; standings: StandingRow[] }
-type Tab = 'matches' | 'standings' | 'knockouts'
-type MatchFilter = 'all' | 'live' | 'upcoming' | 'completed'
+type Tab = 'teams' | 'matches' | 'table' | 'knockouts' | 'settings'
+interface Scorer { id: string; email: string; username: string }
 
-const LIVE_STATUSES = new Set(['IN_PROGRESS', 'INNINGS_BREAK', 'TOSS'])
-const UPCOMING_STATUSES = new Set(['SCHEDULED'])
-const COMPLETED_STATUSES = new Set(['COMPLETED', 'FORFEITED', 'ABANDONED'])
-
-function matchFilter(m: Match, filter: MatchFilter) {
-  if (filter === 'live') return LIVE_STATUSES.has(m.status)
-  if (filter === 'upcoming') return UPCOMING_STATUSES.has(m.status)
-  if (filter === 'completed') return COMPLETED_STATUSES.has(m.status)
-  return true
+const STEP_INFO: Record<NextStep, { title: string; body: string; action?: string; endpoint?: string; confirm?: string }> = {
+  generate_fixtures: {
+    title: 'Add teams, then generate fixtures',
+    body: 'Every team needs at least 2 players. Teams without a pool are spread evenly. Registration closes once fixtures exist.',
+    action: 'Generate fixtures', endpoint: 'matches/generate',
+    confirm: 'Generate the fixtures now? Teams and pools are locked after this.',
+  },
+  play_pool_matches: { title: 'Pool stage in progress', body: 'Score the pool matches. The points table updates after every result.' },
+  generate_knockouts: {
+    title: 'Pool stage finished', body: 'Create the semi-finals from the final points table.',
+    action: 'Create semi-finals', endpoint: 'matches/generate-knockouts',
+    confirm: 'Create the semi-finals from the current points table?',
+  },
+  play_semi_finals: { title: 'Semi-finals in progress', body: 'A tied semi-final needs a super over before the final can be created.' },
+  generate_final: {
+    title: 'Semi-finals finished', body: 'Create the final (and the third-place match if you turned it on).',
+    action: 'Create the final', endpoint: 'matches/generate-final',
+  },
+  play_final: { title: 'Final to play', body: 'The tournament finishes automatically when the final has a winner.' },
+  completed: { title: 'Tournament finished', body: 'Champions, awards and every stat are on the public page.' },
 }
 
 export default function TournamentDetail() {
@@ -39,264 +54,473 @@ export default function TournamentDetail() {
   const [teams, setTeams] = useState<Team[]>([])
   const [matches, setMatches] = useState<Match[]>([])
   const [standings, setStandings] = useState<PoolStandings[]>([])
+  const [nextStep, setNextStep] = useState<NextStep>('generate_fixtures')
+  const [scorers, setScorers] = useState<Scorer[]>([])
   const [loading, setLoading] = useState(true)
+  const [tab, setTab] = useState<Tab | null>(null)
+  const [busy, setBusy] = useState(false)
 
-  const [newTeamName, setNewTeamName] = useState('')
-  const [addingTeam, setAddingTeam] = useState(false)
-  const [playerModal, setPlayerModal] = useState<{ teamId: string; teamName: string } | null>(null)
-  const [playerName, setPlayerName] = useState('')
-  const [addingPlayer, setAddingPlayer] = useState(false)
-  const [showSettings, setShowSettings] = useState(false)
-  const [settingsForm, setSettingsForm] = useState({ name: '', overs: 6, total_teams: 4, players_per_team: 11, pool_count: 1 })
-  const [savingSettings, setSavingSettings] = useState(false)
-  const [activeTab, setActiveTab] = useState<Tab>('matches')
-  const [matchFilterState, setMatchFilterState] = useState<MatchFilter>('all')
-  const [generating, setGenerating] = useState(false)
+  const [newTeam, setNewTeam] = useState('')
+  const [squadTeam, setSquadTeam] = useState<Team | null>(null)
+  const [renaming, setRenaming] = useState<{ kind: 'team' | 'player'; id: string; name: string } | null>(null)
+  const [scheduling, setScheduling] = useState<Match | null>(null)
 
-  const loadData = useCallback(async () => {
+  const load = useCallback(async () => {
     if (!id) return
     try {
-      const [tRes, pRes, teamsRes, mRes, sRes] = await Promise.all([
+      const [t, p, tm, m, s, prog] = await Promise.all([
         api.get(`/tournaments/${id}/`),
         api.get(`/tournaments/${id}/pools/`),
         api.get(`/tournaments/${id}/teams/`),
         api.get(`/tournaments/${id}/matches/`),
         api.get(`/tournaments/${id}/standings/`),
+        api.get(`/tournaments/${id}/progress/`),
       ])
-      
-      setTournament(tRes.data)
-      setPools(Array.isArray(pRes.data.results) ? pRes.data.results : (Array.isArray(pRes.data) ? pRes.data : []))
-      setTeams(Array.isArray(teamsRes.data.results) ? teamsRes.data.results : (Array.isArray(teamsRes.data) ? teamsRes.data : []))
-      setMatches(Array.isArray(mRes.data.results) ? mRes.data.results : (Array.isArray(mRes.data) ? mRes.data : []))
-      setStandings(Array.isArray(sRes.data) ? sRes.data : [])
-    } catch (err: any) {
-      console.error('Data Sync Error:', err)
-      toast.error('Sync failed.')
+      setTournament(t.data)
+      setPools(p.data)
+      setTeams(tm.data)
+      setMatches(m.data)
+      setStandings(s.data)
+      setNextStep(prog.data.next_step)
+      if (t.data.is_owner) setScorers((await api.get(`/tournaments/${id}/scorers/`)).data)
+    } catch (err) {
+      toast.error(apiError(err, 'Could not load the tournament.'))
     } finally {
       setLoading(false)
     }
   }, [id])
 
-  useEffect(() => { loadData() }, [loadData])
+  useEffect(() => { load() }, [load])
+  useLiveUpdates('tournament', id, load)
 
-  async function updateSettings(e: React.FormEvent) {
-    e.preventDefault()
-    setSavingSettings(true)
-    try {
-      await api.patch(`/tournaments/${id}/`, settingsForm)
-      toast.success('Settings updated')
-      setShowSettings(false)
-      loadData()
-    } catch { toast.error('Update failed') } finally { setSavingSettings(false) }
-  }
-
-  async function addTeam(e: React.FormEvent) {
-    e.preventDefault()
-    if (!newTeamName.trim()) return
-    setAddingTeam(true)
-    try {
-      await api.post(`/tournaments/${id}/teams/`, { name: newTeamName })
-      setNewTeamName('')
-      loadData()
-    } catch { toast.error('Failed to add team') } finally { setAddingTeam(false) }
-  }
-
-  async function deleteTeam(teamId: string) {
-    if (!confirm('Delete this team?')) return
-    try {
-      await api.delete(`/teams/${teamId}/`)
-      loadData()
-    } catch { toast.error('Failed to delete') }
-  }
-
-  async function addPlayer(e: React.FormEvent) {
-    e.preventDefault()
-    if (!playerName.trim() || !playerModal) return
-    setAddingPlayer(true)
-    try {
-      await api.post(`/teams/${playerModal.teamId}/players/`, { name: playerName })
-      setPlayerName('')
-      loadData()
-    } catch { toast.error('Failed to add player') } finally { setAddingPlayer(false) }
-  }
-
-  async function deletePlayer(playerId: string) {
-    try {
-      await api.delete(`/players/${playerId}/`)
-      loadData()
-    } catch { toast.error('Failed to remove') }
-  }
-
-  async function generateMatches() {
-    setGenerating(true)
-    try {
-      await api.post(`/tournaments/${id}/matches/generate/`)
-      toast.success('Fixtures generated!')
-      loadData()
-    } catch { toast.error('Failed to generate fixtures') } finally { setGenerating(false) }
-  }
+  const poolName = useMemo(() => Object.fromEntries(pools.map((p) => [p.id, p.name])), [pools])
 
   if (loading) return <PageLoader />
-  if (!tournament) return <div className="p-10 text-white">Tournament not found.</div>
+  if (!tournament) {
+    return <div className="min-h-screen bg-ink-950 text-white p-10">Tournament not found. <Link to="/dashboard" className="underline">Back</Link></div>
+  }
 
+  const owner = tournament.is_owner
   const isSetup = tournament.status === 'SETUP'
-  const teamMap = Object.fromEntries(teams.map((t) => [t.id, t]))
-  const teamsReady = teams.length === tournament.total_teams
-  const squadsReady = teams.length > 0 && teams.every((t) => (t.players?.length || 0) >= tournament.players_per_team)
-  const sortedMatches = [...matches].sort((a, b) => b.match_number - a.match_number)
+  const activeTab: Tab = tab ?? (isSetup ? 'teams' : 'matches')
+  const step = STEP_INFO[nextStep]
+  const registrationLink = `${window.location.origin}/tournaments/${tournament.id}/register`
+  const publicLink = `${window.location.origin}/t/${tournament.id}`
+
+  async function act(fn: () => Promise<unknown>, success?: string) {
+    setBusy(true)
+    try {
+      await fn()
+      if (success) toast.success(success)
+      await load()
+      return true
+    } catch (err) {
+      toast.error(apiError(err))
+      return false
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copy = (text: string, what: string) =>
+    navigator.clipboard?.writeText(text).then(() => toast.success(`${what} copied`), () => toast(text))
 
   return (
-    <div className="min-h-screen bg-[#05060A] text-white selection:bg-neon-cyan/30">
-      <Navbar breadcrumbs={[{ label: 'Dashboard', href: '/dashboard' }, { label: tournament.name }]} />
-      <main className="max-w-5xl mx-auto px-4 py-10 space-y-8">
-        <div className="glass rounded-3xl p-8 flex justify-between items-center border border-white/5">
-          <div className="space-y-2">
-            <h1 className="text-3xl font-black uppercase tracking-tight">{tournament.name}</h1>
-            <div className="flex gap-4 text-[10px] font-bold text-ink-500 uppercase tracking-widest">
-              <span>{tournament.total_teams} Teams</span>
-              <span>{tournament.overs} Overs</span>
-              <Badge status={tournament.status} />
+    <div className="min-h-screen bg-ink-950 text-white">
+      <Navbar breadcrumbs={[{ label: 'My tournaments', href: '/dashboard' }, { label: tournament.name }]} />
+
+      <main className="max-w-6xl mx-auto px-4 py-6 space-y-6">
+        {/* Header */}
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-3 mb-2"><Badge status={tournament.status} />
+              {!owner && <span className="text-sm text-neon-amber">You're a scorer here</span>}
             </div>
+            <h1 className="text-3xl font-display font-bold">{tournament.name}</h1>
+            <p className="text-ink-400 mt-1 text-sm">
+              {tournament.team_count}/{tournament.total_teams} teams · {tournament.overs} overs ·{' '}
+              {tournament.pool_count === 1 ? 'one league' : `${tournament.pool_count} pools`} · up to {tournament.players_per_team} players
+              {tournament.max_overs_per_bowler ? ` · max ${tournament.max_overs_per_bowler} overs per bowler` : ''}
+            </p>
           </div>
-          <Button variant="outline" size="sm" onClick={() => {
-              setSettingsForm({ name: tournament.name, overs: tournament.overs, total_teams: tournament.total_teams, players_per_team: tournament.players_per_team, pool_count: tournament.pool_count });
-              setShowSettings(true);
-          }}>Settings</Button>
+          <div className="flex flex-wrap gap-2">
+            <Link to={`/t/${tournament.id}`} className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 text-sm">
+              <ExternalLink className="w-4 h-4" /> Public page
+            </Link>
+            <Button variant="secondary" onClick={() => copy(publicLink, 'Public link')}><Copy className="w-4 h-4" /> Share</Button>
+            {owner && (
+              <Button variant="secondary" onClick={() => act(() => downloadFile(`/tournaments/${id}/export/`, 'tournament.xlsx'))}>
+                <Download className="w-4 h-4" /> Excel
+              </Button>
+            )}
+          </div>
         </div>
 
-        {isSetup ? (
-          <div className="space-y-8 animate-rise">
-            <div className="glass rounded-3xl p-8 border border-white/5">
-              <h2 className="text-lg font-black uppercase mb-6 flex items-center gap-2">
-                <Users className="text-neon-cyan w-5 h-5" /> Registered Teams
-              </h2>
-              {!teamsReady && (
-                <form onSubmit={addTeam} className="flex gap-2 mb-8">
-                  <input value={newTeamName} onChange={(e) => setNewTeamName(e.target.value)} placeholder="Team Name (e.g. Royal Strikers)" className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm text-white focus:outline-none" />
-                  <Button type="submit" loading={addingTeam}>Register Team</Button>
-                </form>
-              )}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {teams.map(t => (
-                  <div key={t.id} className="bg-white/5 p-5 rounded-2xl border border-white/5 flex justify-between items-center">
-                    <div>
-                       <div className="font-bold text-white uppercase">{t.name}</div>
-                       <div className="text-[10px] text-ink-500 font-bold mt-1 uppercase">{t.players?.length || 0} / {tournament.players_per_team} Players</div>
+        {/* Next step */}
+        <div className="rounded-2xl border border-neon-cyan/20 bg-neon-cyan/[.05] p-5 flex flex-col md:flex-row md:items-center gap-4 justify-between">
+          <div>
+            <p className="font-display font-semibold text-lg">{step.title}</p>
+            <p className="text-ink-300 text-sm mt-1">{step.body}</p>
+          </div>
+          {owner && step.action && (
+            <Button size="lg" loading={busy} onClick={() => {
+              if (step.confirm && !window.confirm(step.confirm)) return
+              act(() => api.post(`/tournaments/${id}/${step.endpoint}/`), 'Done!').then((ok) => ok && setTab('matches'))
+            }}>
+              {step.action} <ArrowRight className="w-4 h-4" />
+            </Button>
+          )}
+        </div>
+
+        {/* Tabs */}
+        <div className="flex gap-1 overflow-x-auto no-scrollbar border-b border-white/5" role="tablist">
+          {([
+            ['teams', `Teams (${teams.length})`],
+            ['matches', `Matches (${matches.length})`],
+            ['table', 'Points table'],
+            ['knockouts', 'Knockouts'],
+            ...(owner ? [['settings', 'Settings & sharing']] : []),
+          ] as [Tab, string][]).map(([key, label]) => (
+            <button key={key} role="tab" aria-selected={activeTab === key} onClick={() => setTab(key)}
+              className={`shrink-0 px-4 py-3 text-sm font-medium border-b-2 transition ${activeTab === key ? 'border-neon-cyan text-white' : 'border-transparent text-ink-400 hover:text-white'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* ── Teams ── */}
+        {activeTab === 'teams' && (
+          <section className="space-y-5">
+            {owner && isSetup && (
+              <div className="flex flex-col sm:flex-row gap-3">
+                {teams.length < tournament.total_teams ? (
+                  <form className="flex gap-2 flex-1" onSubmit={(e) => {
+                    e.preventDefault()
+                    if (!newTeam.trim()) return
+                    act(() => api.post(`/tournaments/${id}/teams/`, { name: newTeam }), 'Team added').then((ok) => ok && setNewTeam(''))
+                  }}>
+                    <input value={newTeam} onChange={(e) => setNewTeam(e.target.value)} placeholder="Team name, e.g. Royal Strikers"
+                      maxLength={100} className="flex-1 min-w-0 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-base focus:outline-none focus:ring-2 focus:ring-neon-cyan/40" />
+                    <Button type="submit" loading={busy}>Add team</Button>
+                  </form>
+                ) : (
+                  <p className="flex-1 text-sm text-emerald-300 self-center">All {tournament.total_teams} team slots are filled.</p>
+                )}
+                {tournament.pool_count > 1 && teams.length > 1 && (
+                  <Button variant="secondary" loading={busy} onClick={() => act(() => api.post(`/tournaments/${id}/pools/randomize/`), 'Pools shuffled')}>
+                    <Shuffle className="w-4 h-4" /> Shuffle pools
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {teams.length === 0 ? (
+              <div className="glass rounded-2xl p-8 text-center text-ink-400">
+                No teams yet. Add them above, or turn on self-registration in <button className="text-neon-cyan underline" onClick={() => setTab('settings')}>Settings & sharing</button>.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {teams.map((t) => (
+                  <div key={t.id} className="glass rounded-2xl p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-white truncate">{t.name}</p>
+                        <p className={`text-sm ${t.player_count < 2 ? 'text-amber-300' : 'text-ink-400'}`}>
+                          {t.player_count}/{tournament.players_per_team} players{t.player_count < 2 ? ' — needs at least 2' : ''}
+                        </p>
+                      </div>
+                      {owner && (
+                        <div className="flex gap-1 shrink-0">
+                          <IconBtn label="Edit squad" onClick={() => setSquadTeam(t)}><UserPlus className="w-4 h-4" /></IconBtn>
+                          <IconBtn label="Rename team" onClick={() => setRenaming({ kind: 'team', id: t.id, name: t.name })}><Pencil className="w-4 h-4" /></IconBtn>
+                          {isSetup && (
+                            <IconBtn label="Delete team" danger onClick={() => {
+                              if (window.confirm(`Delete ${t.name} and its ${t.player_count} players?`)) act(() => api.delete(`/teams/${t.id}/`), 'Team deleted')
+                            }}><Trash2 className="w-4 h-4" /></IconBtn>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <div className="flex gap-2">
-                       <button onClick={() => setPlayerModal({ teamId: t.id, teamName: t.name })} className="p-2 bg-white/5 rounded-lg text-neon-cyan hover:bg-neon-cyan/10 transition" title="Add Players"><UserPlus size={16} /></button>
-                       <button onClick={() => deleteTeam(t.id)} className="p-2 bg-white/5 rounded-lg text-rose-500 hover:bg-rose-500/10 transition" title="Remove Team"><Trash2 size={16} /></button>
-                    </div>
+                    {t.players.length > 0 && (
+                      <p className="text-sm text-ink-300 mt-3 leading-relaxed">{t.players.map((p) => p.name).join(', ')}</p>
+                    )}
+                    {tournament.pool_count > 1 && (
+                      owner && isSetup ? (
+                        <select value={t.pool ?? ''} onChange={(e) => act(() => api.patch(`/teams/${t.id}/`, { pool: e.target.value || null }))}
+                          className="mt-3 bg-ink-900 border border-white/10 rounded-lg px-3 py-2 text-sm">
+                          <option value="">Pool: decide automatically</option>
+                          {pools.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                      ) : t.pool && <p className="text-xs text-ink-500 mt-3">{poolName[t.pool]}</p>
+                    )}
                   </div>
                 ))}
               </div>
-            </div>
-            
-            <div className={`text-center py-12 glass rounded-3xl border border-white/5 ${(!teamsReady || !squadsReady) ? 'opacity-30 grayscale pointer-events-none' : ''}`}>
-               <h2 className="text-2xl font-black uppercase text-white mb-8">Tournament Ready</h2>
-               <p className="text-ink-500 text-sm mb-10 max-w-md mx-auto uppercase font-bold tracking-widest">Register all teams and full squads to generate fixtures.</p>
-               <Button onClick={generateMatches} loading={generating} className="h-16 px-12 rounded-2xl bg-neon-cyan text-ink-950 shadow-glow-cyan font-black">
-                  <PlayCircle className="w-6 h-6 mr-3" /> Generate Fixtures
-               </Button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-8 animate-rise">
-            <div className="flex gap-2 bg-ink-900/50 p-1.5 rounded-xl border border-white/5 w-fit">
-               {(['matches', 'standings'] as Tab[]).map(t => (
-                 <button key={t} onClick={() => setActiveTab(t)} className={`px-6 py-2 rounded-lg text-[10px] font-black uppercase tracking-widest transition-all ${activeTab === t ? 'bg-white/10 text-white shadow-sm' : 'text-ink-500 hover:text-white'}`}>{t}</button>
-               ))}
-            </div>
+            )}
+          </section>
+        )}
 
-            {activeTab === 'matches' && (
-              <div className="space-y-6">
-                <div className="flex gap-2">
-                  {(['all', 'live', 'upcoming', 'completed'] as MatchFilter[]).map((f) => (
-                    <button key={f} onClick={() => setMatchFilterState(f)} className={`px-5 py-2 rounded-xl text-[10px] font-black uppercase border transition-all ${matchFilterState === f ? 'bg-neon-cyan/10 border-neon-cyan/50 text-neon-cyan shadow-glow-cyan/10' : 'bg-white/5 border-white/5 text-ink-500 hover:text-white'}`}>{f}</button>
-                  ))}
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                  {sortedMatches.filter(m => matchFilter(m, matchFilterState)).map((m) => (
-                    <div key={m.id} onClick={() => navigate(`/matches/${m.id}`)} className="glass p-7 rounded-3xl border border-white/[.06] cursor-pointer hover:border-neon-cyan/30 group transition-all">
-                      <div className="flex justify-between mb-6"><Badge status={m.status} /><ArrowRight size={16} className="text-ink-500 group-hover:text-neon-cyan transition-all" /></div>
-                      <div className="space-y-4">
-                         <div className="text-xl font-black text-white truncate uppercase tracking-tight">{teamMap[m.team1]?.name || 'TBD'}</div>
-                         <div className="text-[10px] text-ink-800 font-black tracking-tighter">VS</div>
-                         <div className="text-xl font-black text-white truncate uppercase tracking-tight">{teamMap[m.team2]?.name || 'TBD'}</div>
-                      </div>
+        {/* ── Matches ── */}
+        {activeTab === 'matches' && (
+          <section className="space-y-6">
+            {matches.length === 0 ? (
+              <p className="text-ink-500 text-center py-10">No fixtures yet.</p>
+            ) : (
+              (['FINAL', 'THIRD_PLACE', 'SEMI_FINAL', 'POOL'] as const).map((stage) => {
+                const list = matches.filter((m) => m.stage === stage).sort((a, b) => a.match_number - b.match_number)
+                if (!list.length) return null
+                return (
+                  <div key={stage} className="space-y-3">
+                    <h2 className="font-display font-semibold text-ink-300">{stage === 'POOL' ? 'Pool matches' : STAGE_LABEL[stage]}</h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {list.map((m) => (
+                        <div key={m.id} className="relative">
+                          <MatchListItem match={m} to={`/matches/${m.id}`} poolName={m.pool ? poolName[m.pool] : undefined} />
+                          {owner && m.status === 'SCHEDULED' && (
+                            <button onClick={() => setScheduling(m)} aria-label="Set time and ground"
+                              className="absolute bottom-3 right-3 p-2 rounded-lg bg-white/5 hover:bg-white/10 text-ink-300">
+                              <CalendarClock className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              </div>
+                  </div>
+                )
+              })
             )}
-            
-            {activeTab === 'standings' && (
-               <div className="space-y-8">
-                  {standings.map(ps => (
-                    <div key={ps.pool.id} className="glass rounded-3xl overflow-hidden border border-white/5">
-                       <div className="bg-white/5 p-4 font-black uppercase text-[10px] tracking-widest border-b border-white/5 text-ink-400">{ps.pool.name} Standings</div>
-                       <table className="w-full text-sm">
-                          <thead><tr className="text-ink-600 border-b border-white/5 uppercase text-[9px] font-black"><th className="p-4 text-left">Team</th><th className="p-4">P</th><th className="p-4">W</th><th className="p-4">L</th><th className="p-4">Pts</th></tr></thead>
-                          <tbody>
-                            {ps.standings.map(row => (
-                              <tr key={row.id} className="border-b border-white/[0.02] hover:bg-white/[0.01]">
-                                 <td className="p-4 font-bold text-white uppercase">{row.name}</td>
-                                 <td className="p-4 text-center font-mono">{row.P}</td>
-                                 <td className="p-4 text-center text-emerald-400 font-mono">{row.W}</td>
-                                 <td className="p-4 text-center text-rose-400 font-mono">{row.L}</td>
-                                 <td className="p-4 text-center font-black text-white font-mono">{row.Pts}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                       </table>
-                    </div>
-                  ))}
-               </div>
-            )}
-          </div>
+          </section>
+        )}
+
+        {activeTab === 'table' && <StandingsTable pools={standings} qualify={qualifiersPerPool(tournament.pool_count)} />}
+        {activeTab === 'knockouts' && <Bracket matches={matches} linkTo={(m) => `/matches/${m.id}`} />}
+
+        {/* ── Settings ── */}
+        {activeTab === 'settings' && owner && (
+          <SettingsPanel
+            tournament={tournament} scorers={scorers} busy={busy} registrationLink={registrationLink}
+            onCopy={copy} act={act}
+            onDeleted={() => navigate('/dashboard')}
+          />
         )}
       </main>
 
-      <Modal open={!!playerModal} onClose={() => setPlayerModal(null)} title={`Squad: ${playerModal?.teamName}`}>
-        {playerModal && (
-          <div className="space-y-6">
-            <form onSubmit={addPlayer} className="flex gap-2">
-              <input value={playerName} onChange={(e) => setPlayerName(e.target.value)} placeholder="Player Name" className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm text-white focus:outline-none" />
-              <Button type="submit" loading={addingPlayer}>Add Player</Button>
-            </form>
-            <div className="space-y-2">
-              {teams.find(t => t.id === playerModal.teamId)?.players?.map(p => (
-                <div key={p.id} className="bg-white/5 p-4 rounded-xl flex justify-between items-center border border-white/5">
-                  <span className="text-sm font-bold uppercase text-white">{p.name}</span>
-                  <button onClick={() => deletePlayer(p.id)} className="text-rose-500 hover:bg-rose-500/10 p-2 rounded-lg transition" title="Remove Player"><Trash2 size={16} /></button>
-                </div>
-              ))}
-            </div>
-          </div>
+      {/* Squad editor */}
+      <SquadModal team={squadTeam ? teams.find((t) => t.id === squadTeam.id) ?? null : null}
+        max={tournament.players_per_team} onClose={() => setSquadTeam(null)} act={act}
+        onRename={(p) => setRenaming({ kind: 'player', id: p.id, name: p.name })} />
+
+      {/* Rename */}
+      <Modal open={!!renaming} onClose={() => setRenaming(null)} title={renaming?.kind === 'team' ? 'Rename team' : 'Rename player'} size="sm">
+        {renaming && (
+          <form className="space-y-4" onSubmit={(e) => {
+            e.preventDefault()
+            const url = renaming.kind === 'team' ? `/teams/${renaming.id}/` : `/players/${renaming.id}/`
+            act(() => api.patch(url, { name: renaming.name }), 'Saved').then((ok) => ok && setRenaming(null))
+          }}>
+            <Input label="Name" value={renaming.name} onChange={(e) => setRenaming({ ...renaming, name: e.target.value })} required autoFocus maxLength={100} />
+            <Button type="submit" loading={busy} className="w-full">Save</Button>
+          </form>
         )}
       </Modal>
 
-      <Modal open={showSettings} onClose={() => setShowSettings(false)} title="Tournament Settings">
-        <form onSubmit={updateSettings} className="space-y-6">
-          <Input label="Tournament Name" value={settingsForm.name} onChange={(e) => setSettingsForm({...settingsForm, name: e.target.value})} required />
-          <div className="grid grid-cols-2 gap-4">
-             <div className="space-y-2">
-                <label className="block text-[10px] font-black uppercase text-ink-500 tracking-widest ml-1">Overs</label>
-                <select value={settingsForm.overs} onChange={(e) => setSettingsForm({...settingsForm, overs: Number(e.target.value)})} className="w-full bg-ink-900 border border-white/10 rounded-xl px-4 py-3 text-sm text-white appearance-none">
-                  {[2, 4, 6, 8, 10, 12, 15, 20].map(o => <option key={o} value={o}>{o} Overs</option>)}
-                </select>
-             </div>
-             <div className="space-y-2">
-                <label className="block text-[10px] font-black uppercase text-ink-500 tracking-widest ml-1">Squad Size</label>
-                <select value={settingsForm.players_per_team} onChange={(e) => setSettingsForm({...settingsForm, players_per_team: Number(e.target.value)})} className="w-full bg-ink-900 border border-white/10 rounded-xl px-4 py-3 text-sm text-white appearance-none">
-                  {[5, 6, 7, 8, 9, 10, 11].map(p => <option key={p} value={p}>{p} Players</option>)}
-                </select>
-             </div>
-          </div>
-          <Button type="submit" loading={savingSettings} className="w-full h-14 rounded-xl">Save All Changes</Button>
-          <p className="text-[9px] text-rose-500 font-bold uppercase text-center tracking-widest">Note: Changing overs or team size will reset matches.</p>
-        </form>
-      </Modal>
+      {/* Schedule */}
+      <ScheduleModal match={scheduling} onClose={() => setScheduling(null)} act={act} busy={busy} />
     </div>
+  )
+}
+
+function IconBtn({ label, onClick, children, danger }: { label: string; onClick: () => void; children: React.ReactNode; danger?: boolean }) {
+  return (
+    <button onClick={onClick} aria-label={label} title={label}
+      className={`p-2.5 rounded-lg bg-white/5 transition ${danger ? 'text-rose-400 hover:bg-rose-500/10' : 'text-neon-cyan hover:bg-neon-cyan/10'}`}>
+      {children}
+    </button>
+  )
+}
+
+type Act = (fn: () => Promise<unknown>, success?: string) => Promise<boolean>
+
+function SquadModal({ team, max, onClose, act, onRename }: {
+  team: Team | null; max: number; onClose: () => void; act: Act; onRename: (p: { id: string; name: string }) => void
+}) {
+  const [text, setText] = useState('')
+  if (!team) return null
+  const names = text.split(/\n|,/).map((n) => n.trim()).filter(Boolean)
+  const room = max - team.players.length
+
+  return (
+    <Modal open onClose={onClose} title={`${team.name} squad`} size="lg">
+      <div className="space-y-5">
+        {room > 0 ? (
+          <form className="space-y-3" onSubmit={(e) => {
+            e.preventDefault()
+            if (!names.length) return
+            act(() => api.post(`/teams/${team.id}/players/`, { names }), `${names.length} player(s) added`).then((ok) => ok && setText(''))
+          }}>
+            <label className="block text-sm text-ink-300" htmlFor="squad-names">
+              Add players — one name per line (or separated by commas). {room} place{room === 1 ? '' : 's'} left.
+            </label>
+            <textarea id="squad-names" value={text} onChange={(e) => setText(e.target.value)} rows={4}
+              placeholder={'Rohit\nVirat\nSurya'}
+              className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-base focus:outline-none focus:ring-2 focus:ring-neon-cyan/40" />
+            <Button type="submit" disabled={!names.length || names.length > room} className="w-full">
+              {names.length > room ? `Only ${room} more allowed` : `Add ${names.length || ''} player${names.length === 1 ? '' : 's'}`}
+            </Button>
+          </form>
+        ) : (
+          <p className="text-sm text-emerald-300">The squad is full ({max} players).</p>
+        )}
+        <ul className="divide-y divide-white/5">
+          {team.players.map((p) => (
+            <li key={p.id} className="flex items-center justify-between py-2.5">
+              <span>{p.name}</span>
+              <span className="flex gap-1">
+                <IconBtn label="Rename" onClick={() => onRename(p)}><Pencil className="w-4 h-4" /></IconBtn>
+                <IconBtn label="Remove" danger onClick={() => {
+                  if (window.confirm(`Remove ${p.name} from ${team.name}?`)) act(() => api.delete(`/players/${p.id}/`), 'Player removed')
+                }}><X className="w-4 h-4" /></IconBtn>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </Modal>
+  )
+}
+
+function toLocalInput(iso: string | null) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+
+function ScheduleModal({ match, onClose, act, busy }: { match: Match | null; onClose: () => void; act: Act; busy: boolean }) {
+  const [when, setWhen] = useState('')
+  const [venue, setVenue] = useState('')
+  useEffect(() => {
+    setWhen(toLocalInput(match?.scheduled_at ?? null))
+    setVenue(match?.venue ?? '')
+  }, [match])
+  if (!match) return null
+  return (
+    <Modal open onClose={onClose} title={`Match ${match.match_number}: time & ground`} size="sm">
+      <form className="space-y-4" onSubmit={(e) => {
+        e.preventDefault()
+        act(() => api.patch(`/matches/${match.id}/`, { scheduled_at: when ? new Date(when).toISOString() : null, venue }), 'Saved')
+          .then((ok) => ok && onClose())
+      }}>
+        <p className="text-sm text-ink-400">{match.team1_name} vs {match.team2_name}</p>
+        <Input label="Start time" type="datetime-local" value={when} onChange={(e) => setWhen(e.target.value)} />
+        <Input label="Ground / venue" value={venue} onChange={(e) => setVenue(e.target.value)} maxLength={100} placeholder="e.g. Sector 9 park" />
+        <Button type="submit" loading={busy} className="w-full">Save</Button>
+      </form>
+    </Modal>
+  )
+}
+
+function SettingsPanel({ tournament, scorers, busy, registrationLink, onCopy, act, onDeleted }: {
+  tournament: Tournament; scorers: Scorer[]; busy: boolean; registrationLink: string
+  onCopy: (text: string, what: string) => void; act: Act; onDeleted: () => void
+}) {
+  const id = tournament.id
+  const isSetup = tournament.status === 'SETUP'
+  const [form, setForm] = useState<TournamentFormValues>({
+    name: tournament.name, overs: tournament.overs, total_teams: tournament.total_teams,
+    players_per_team: tournament.players_per_team, pool_count: tournament.pool_count,
+    max_overs_per_bowler: tournament.max_overs_per_bowler, third_place_match: tournament.third_place_match,
+  })
+  const [scorerEmail, setScorerEmail] = useState('')
+
+  const changedFormat = (['overs', 'total_teams', 'players_per_team', 'pool_count'] as const)
+    .filter((k) => form[k] !== tournament[k])
+
+  return (
+    <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div className="space-y-6">
+        <div className="glass rounded-2xl p-5 space-y-4">
+          <h2 className="font-display font-semibold text-lg">Team self-registration</h2>
+          <p className="text-sm text-ink-400">Captains can register their team and squad from a link — no account needed. It closes automatically when fixtures are generated.</p>
+          {isSetup ? (
+            <>
+              <label className="flex items-center gap-3 cursor-pointer">
+                <input type="checkbox" className="w-5 h-5 accent-cyan-400" checked={tournament.registration_open}
+                  onChange={(e) => act(() => api.patch(`/tournaments/${id}/`, { registration_open: e.target.checked }),
+                    e.target.checked ? 'Registration is open' : 'Registration closed')} />
+                <span>{tournament.registration_open ? 'Open — captains can register' : 'Closed'}</span>
+              </label>
+              {tournament.registration_open && (
+                <div className="flex gap-2">
+                  <input readOnly value={registrationLink} className="flex-1 min-w-0 bg-ink-900 border border-white/10 rounded-xl px-3 py-2 text-sm text-ink-300" />
+                  <Button variant="secondary" onClick={() => onCopy(registrationLink, 'Registration link')}><Copy className="w-4 h-4" /> Copy</Button>
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="text-sm text-ink-500">Closed — fixtures have been generated.</p>
+          )}
+        </div>
+
+        <div className="glass rounded-2xl p-5 space-y-4">
+          <h2 className="font-display font-semibold text-lg flex items-center gap-2"><Users className="w-5 h-5" /> Scorers</h2>
+          <p className="text-sm text-ink-400">Scorers can do the toss and score matches on their own phones. They can't change teams or settings. They need an account first.</p>
+          <form className="flex gap-2" onSubmit={(e) => {
+            e.preventDefault()
+            act(() => api.post(`/tournaments/${id}/scorers/`, { email: scorerEmail }), 'Scorer added').then((ok) => ok && setScorerEmail(''))
+          }}>
+            <input type="email" required value={scorerEmail} onChange={(e) => setScorerEmail(e.target.value)} placeholder="scorer@example.com"
+              className="flex-1 min-w-0 bg-white/5 border border-white/10 rounded-xl px-4 py-2.5 text-base focus:outline-none focus:ring-2 focus:ring-neon-cyan/40" />
+            <Button type="submit" loading={busy}>Add</Button>
+          </form>
+          {scorers.length > 0 && (
+            <ul className="divide-y divide-white/5">
+              {scorers.map((s) => (
+                <li key={s.id} className="flex items-center justify-between py-2 text-sm">
+                  <span>{s.username} <span className="text-ink-500">· {s.email}</span></span>
+                  <IconBtn label="Remove scorer" danger onClick={() => act(() => api.delete(`/tournaments/${id}/scorers/`, { data: { user_id: s.id } }), 'Scorer removed')}>
+                    <X className="w-4 h-4" />
+                  </IconBtn>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+
+      <div className="space-y-6">
+        <form className="glass rounded-2xl p-5 space-y-5" onSubmit={(e) => {
+          e.preventDefault()
+          const payload: Partial<TournamentFormValues> = { ...form }
+          if (!isSetup) changedFormat.forEach((k) => delete payload[k])
+          act(() => api.patch(`/tournaments/${id}/`, payload), 'Settings saved')
+        }}>
+          <h2 className="font-display font-semibold text-lg">Tournament settings</h2>
+          <TournamentForm value={form} onChange={setForm} locked={!isSetup} />
+          <Button type="submit" loading={busy} className="w-full">Save settings</Button>
+        </form>
+
+        <div className="rounded-2xl border border-rose-500/20 bg-rose-500/[.04] p-5 space-y-4">
+          <h2 className="font-display font-semibold text-lg text-rose-300">Danger zone</h2>
+          {!isSetup && (
+            <div className="space-y-2">
+              <p className="text-sm text-ink-300">Reset deletes every match and score and goes back to team registration. Teams and players are kept.</p>
+              <Button variant="secondary" onClick={() => {
+                const typed = window.prompt(`Type RESET to delete all ${tournament.name} matches and scores.`)
+                if (typed === 'RESET') act(() => api.post(`/tournaments/${id}/reset/`, { confirm: true }), 'Tournament reset')
+              }}>Reset tournament</Button>
+            </div>
+          )}
+          <div className="space-y-2">
+            <p className="text-sm text-ink-300">Delete hides the tournament from everyone, including the public page.</p>
+            <Button variant="danger" onClick={() => {
+              if (!window.confirm(`Delete ${tournament.name}? This can't be undone from the app.`)) return
+              api.delete(`/tournaments/${id}/`)
+                .then(() => { toast.success('Tournament deleted'); onDeleted() })
+                .catch((err) => toast.error(apiError(err)))
+            }}><Trash2 className="w-4 h-4" /> Delete tournament</Button>
+          </div>
+        </div>
+      </div>
+    </section>
   )
 }

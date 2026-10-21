@@ -3,6 +3,7 @@
 from .base import *  # noqa: F401,F403
 
 DEBUG = True
+AUTH_COOKIE_SECURE = False  # plain http on localhost
 
 # Optional dev tools — install with: pip install -r requirements/dev.txt
 try:

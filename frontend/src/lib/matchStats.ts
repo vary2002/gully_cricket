@@ -1,7 +1,7 @@
 // Pure functions that turn raw ball-by-ball data into scorecard rows.
-// Used on the public live match page so fans get the full picture.
 
 import type { Ball, Player } from "../types";
+import { ballPosition, ballsToOvers, isLegal, WICKET_LABEL } from "./cricket";
 
 export interface BatterRow {
   id: string;
@@ -13,345 +13,209 @@ export interface BatterRow {
   sr: number;
   onStrike: boolean;
   status: "batting" | "not-out" | "out";
-  dismissal: {
-    text: string;        // "c Smith b Bolt"
-    type: string;        // "CAUGHT" / "BOWLED" / …
-    overBall: string;    // "3.4"
-    teamScore: string;   // "42/3"
-  } | null;
+  dismissal: string | null;
 }
 
 export interface BowlerRow {
   id: string;
   name: string;
-  oversText: string;   // "3.4"
-  legalBalls: number;  // 22
+  oversText: string;
+  legalBalls: number;
   maidens: number;
-  runs: number;        // conceded
+  runs: number;
   wickets: number;
   econ: number;
   dots: number;
-  extras: number;      // wides + noballs against bowler
+  wides: number;
+  noballs: number;
 }
 
 export interface WicketRow {
-  wkt: number;           // 1st wicket, 2nd wicket, etc.
-  playerOut: string;     // name
-  bowler: string;        // name or ""
-  type: string;          // BOWLED / CAUGHT / RUN_OUT / STUMPED / LBW / HIT_WICKET
-  overBall: string;      // "3.4"
-  teamScore: string;     // "42/3"
+  wkt: number;
+  playerOut: string;
+  position: string;
+  teamScore: string;
 }
 
 export interface CommentaryItem {
   id: string;
-  overBall: string;
+  position: string;
   bowler: string;
   striker: string;
-  title: string;        // "SIX!" / "OUT!" / "FOUR!" / "1 run"
-  desc: string;         // "driven through covers" (synthesized)
+  title: string;
+  desc: string;
   tone: "six" | "four" | "wicket" | "extra" | "dot" | "run";
-  isBoundary: boolean;
-  isWicket: boolean;
 }
 
-function oversDisplay(legalBalls: number) {
-  const o = Math.floor(legalBalls / 6);
-  const b = legalBalls % 6;
-  return `${o}.${b}`;
+export interface ExtrasBreakdown {
+  wides: number;
+  noballs: number;
+  byes: number;
+  legbyes: number;
+  total: number;
 }
 
-function playerName(id: string | null | undefined, pm: Record<string, Player>) {
-  if (!id) return "—";
-  return pm[id]?.name ?? "—";
+function name(id: string | null | undefined, pm: Record<string, Player>) {
+  return (id && pm[id]?.name) || "—";
 }
 
-function ballLocator(ballNum: number, overNum: number) {
-  // Display as `over.ballInOver` (1-indexed ball within over).
-  return `${overNum}.${ballNum + 1}`;
+/** Runs charged to the bowler: everything except byes and leg-byes. */
+export function bowlerRuns(b: Ball) {
+  if (b.is_wide) return b.total_runs;
+  if (b.is_bye || b.is_legbye) return b.total_runs - b.extra_runs;
+  return b.total_runs;
 }
 
-function dismissalText(b: Ball, pm: Record<string, Player>): string {
-  const t = b.wicket_type?.toUpperCase() ?? "OUT";
-  const bowler = playerName(b.bowler, pm);
-  const fielder = b.fielder ? playerName(b.fielder, pm) : null;
-  switch (t) {
+export function dismissalText(b: Ball, pm: Record<string, Player>): string {
+  const bowler = name(b.bowler, pm);
+  const fielder = b.fielder ? name(b.fielder, pm) : null;
+  switch (b.wicket_type) {
     case "BOWLED":
       return `b ${bowler}`;
     case "CAUGHT":
-      return fielder ? `c ${fielder} b ${bowler}` : `c & b ${bowler}`;
+      return fielder && b.fielder !== b.bowler ? `c ${fielder} b ${bowler}` : `c & b ${bowler}`;
     case "LBW":
       return `lbw b ${bowler}`;
     case "STUMPED":
-      return fielder ? `st ${fielder} b ${bowler}` : `stumped b ${bowler}`;
+      return `st ${fielder ?? "?"} b ${bowler}`;
     case "RUN_OUT":
       return fielder ? `run out (${fielder})` : "run out";
     case "HIT_WICKET":
       return `hit wicket b ${bowler}`;
     default:
-      return t.replace(/_/g, " ").toLowerCase();
+      return "out";
   }
 }
-
-/* ─── BATTING ─── */
 
 export function computeBatting(
   balls: Ball[],
   battingTeamPlayers: Player[],
   pm: Record<string, Player>,
-  inningsCompleted: boolean
+  crease: { striker: string | null; non_striker: string | null } | null
 ): BatterRow[] {
-  const stats: Record<
-    string,
-    { runs: number; balls: number; fours: number; sixes: number }
-  > = {};
-  const dismissal: Record<
-    string,
-    { text: string; type: string; overBall: string; teamScore: string }
-  > = {};
-
-  let running = 0;
-  let wktsSoFar = 0;
-  const onCrease = new Set<string>();
+  const stats: Record<string, { runs: number; balls: number; fours: number; sixes: number }> = {};
+  const dismissal: Record<string, string> = {};
+  const order: Record<string, number> = {};
+  const seen = (id: string | null) => {
+    if (id && !(id in order)) order[id] = Object.keys(order).length;
+  };
 
   for (const b of balls) {
-    onCrease.add(b.striker);
-    onCrease.add(b.non_striker);
-    stats[b.striker] ??= { runs: 0, balls: 0, fours: 0, sixes: 0 };
-    if (!b.is_wide) stats[b.striker].balls++;
-    stats[b.striker].runs += b.runs_scored;
-    if (b.runs_scored === 4 && !b.is_wide && !b.is_noball)
-      stats[b.striker].fours++;
-    if (b.runs_scored === 6 && !b.is_wide && !b.is_noball)
-      stats[b.striker].sixes++;
-
-    running += b.total_runs;
-    if (b.is_wicket) {
-      wktsSoFar++;
-      const out = b.dismissed_player ?? b.striker;
-      dismissal[out] = {
-        text: dismissalText(b, pm),
-        type: b.wicket_type ?? "OUT",
-        overBall: ballLocator(b.ball_number, b.over_number),
-        teamScore: `${running}/${wktsSoFar}`,
-      };
-    }
+    seen(b.striker);
+    seen(b.non_striker);
+    const s = (stats[b.striker] ??= { runs: 0, balls: 0, fours: 0, sixes: 0 });
+    if (!b.is_wide) s.balls++;
+    s.runs += b.runs_scored;
+    if (b.is_boundary && b.runs_scored === 4) s.fours++;
+    if (b.is_boundary && b.runs_scored === 6) s.sixes++;
+    if (b.is_wicket && b.dismissed_player) dismissal[b.dismissed_player] = dismissalText(b, pm);
   }
+  seen(crease?.striker ?? null);
+  seen(crease?.non_striker ?? null);
 
-  const lastBall = balls[balls.length - 1];
-  const currentStriker = lastBall?.striker;
-  const currentNonStriker = lastBall?.non_striker;
-
-  // Preserve batting order: players who came in first appear first in the feed.
-  const firstAppearance: Record<string, number> = {};
-  balls.forEach((b, i) => {
-    if (!(b.striker in firstAppearance)) firstAppearance[b.striker] = i;
-    if (!(b.non_striker in firstAppearance))
-      firstAppearance[b.non_striker] = i;
-  });
-
-  const rows: BatterRow[] = battingTeamPlayers
-    .filter((p) => p.id in firstAppearance)
-    .sort((a, b) => firstAppearance[a.id] - firstAppearance[b.id])
+  return battingTeamPlayers
+    .filter((p) => p.id in order)
+    .sort((a, b) => order[a.id] - order[b.id])
     .map((p) => {
       const s = stats[p.id] ?? { runs: 0, balls: 0, fours: 0, sixes: 0 };
-      const d = dismissal[p.id];
-      const atCrease =
-        !inningsCompleted &&
-        (p.id === currentStriker || p.id === currentNonStriker);
+      const atCrease = crease ? p.id === crease.striker || p.id === crease.non_striker : false;
       return {
         id: p.id,
         name: p.name,
-        runs: s.runs,
-        balls: s.balls,
-        fours: s.fours,
-        sixes: s.sixes,
-        sr: s.balls ? +((s.runs / s.balls) * 100).toFixed(2) : 0,
-        onStrike: !inningsCompleted && p.id === currentStriker,
-        status: d ? "out" : atCrease ? "batting" : "not-out",
-        dismissal: d ? d : null,
-      };
-    });
-
-  return rows;
-}
-
-/* ─── BOWLING ─── */
-
-export function computeBowling(
-  balls: Ball[],
-  bowlingTeamPlayers: Player[],
-  pm: Record<string, Player>
-): BowlerRow[] {
-  const s: Record<
-    string,
-    {
-      legalBalls: number;
-      runs: number;
-      wickets: number;
-      dots: number;
-      extras: number;
-      overRunsByOver: Record<number, number>;
-      overLegalByOver: Record<number, number>;
-    }
-  > = {};
-
-  for (const b of balls) {
-    const bid = b.bowler;
-    if (!bid) continue;
-    s[bid] ??= {
-      legalBalls: 0,
-      runs: 0,
-      wickets: 0,
-      dots: 0,
-      extras: 0,
-      overRunsByOver: {},
-      overLegalByOver: {},
-    };
-    const rec = s[bid];
-    if (!b.is_wide && !b.is_noball) rec.legalBalls++;
-    // Runs conceded includes extras for wides & no-balls; byes/legbyes not tracked separately here.
-    rec.runs += b.total_runs;
-    if (b.is_wide || b.is_noball) rec.extras += 1 + (b.extra_runs || 0);
-    if (b.is_wicket && b.wicket_type !== "RUN_OUT") rec.wickets++;
-    if (
-      !b.is_wide &&
-      !b.is_noball &&
-      b.runs_scored === 0 &&
-      !b.is_wicket
-    )
-      rec.dots++;
-
-    rec.overRunsByOver[b.over_number] =
-      (rec.overRunsByOver[b.over_number] ?? 0) + b.total_runs;
-    if (!b.is_wide && !b.is_noball) {
-      rec.overLegalByOver[b.over_number] =
-        (rec.overLegalByOver[b.over_number] ?? 0) + 1;
-    }
-  }
-
-  const firstOver: Record<string, number> = {};
-  balls.forEach((b, i) => {
-    if (!(b.bowler in firstOver)) firstOver[b.bowler] = i;
-  });
-
-  return bowlingTeamPlayers
-    .filter((p) => p.id in s)
-    .sort((a, b) => firstOver[a.id] - firstOver[b.id])
-    .map((p) => {
-      const rec = s[p.id];
-      const overs = oversDisplay(rec.legalBalls);
-      const econ =
-        rec.legalBalls > 0 ? +((rec.runs / rec.legalBalls) * 6).toFixed(2) : 0;
-      // Maiden = full 6-ball over with 0 runs and no wides/noballs
-      let maidens = 0;
-      Object.entries(rec.overRunsByOver).forEach(([ov, runs]) => {
-        const legal = rec.overLegalByOver[+ov] ?? 0;
-        if (legal === 6 && runs === 0) maidens++;
-      });
-      return {
-        id: p.id,
-        name: p.name,
-        oversText: overs,
-        legalBalls: rec.legalBalls,
-        maidens,
-        runs: rec.runs,
-        wickets: rec.wickets,
-        econ,
-        dots: rec.dots,
-        extras: rec.extras,
+        ...s,
+        sr: s.balls ? +((s.runs / s.balls) * 100).toFixed(1) : 0,
+        onStrike: !!crease && p.id === crease.striker,
+        status: dismissal[p.id] ? "out" : atCrease ? "batting" : "not-out",
+        dismissal: dismissal[p.id] ?? null,
       };
     });
 }
 
-/* ─── FALL OF WICKETS ─── */
-
-export function computeFallOfWickets(
-  balls: Ball[],
-  pm: Record<string, Player>
-): WicketRow[] {
-  const rows: WicketRow[] = [];
-  let cum = 0;
-  let wkt = 0;
+export function computeBowling(balls: Ball[], bowlingTeamPlayers: Player[]): BowlerRow[] {
+  const s: Record<string, BowlerRow & { overRuns: Record<number, number>; overLegal: Record<number, number> }> = {};
+  const order: string[] = [];
   for (const b of balls) {
-    cum += b.total_runs;
-    if (b.is_wicket) {
-      wkt++;
-      const who = b.dismissed_player ?? b.striker;
-      rows.push({
-        wkt,
-        playerOut: playerName(who, pm),
-        bowler: playerName(b.bowler, pm),
-        type: b.wicket_type ?? "OUT",
-        overBall: ballLocator(b.ball_number, b.over_number),
-        teamScore: `${cum}/${wkt}`,
-      });
+    if (!s[b.bowler]) {
+      order.push(b.bowler);
+      s[b.bowler] = {
+        id: b.bowler, name: "", oversText: "0.0", legalBalls: 0, maidens: 0, runs: 0, wickets: 0,
+        econ: 0, dots: 0, wides: 0, noballs: 0, overRuns: {}, overLegal: {},
+      };
     }
+    const r = s[b.bowler];
+    const charged = bowlerRuns(b);
+    r.runs += charged;
+    r.overRuns[b.over_number] = (r.overRuns[b.over_number] ?? 0) + charged;
+    if (b.is_wide) r.wides++;
+    if (b.is_noball) r.noballs++;
+    if (isLegal(b)) {
+      r.legalBalls++;
+      r.overLegal[b.over_number] = (r.overLegal[b.over_number] ?? 0) + 1;
+      if (charged === 0) r.dots++;
+    }
+    if (b.is_wicket && b.wicket_type !== "RUN_OUT") r.wickets++;
   }
-  return rows;
-}
-
-/* ─── COMMENTARY ─── */
-
-export function buildCommentary(
-  balls: Ball[],
-  pm: Record<string, Player>,
-  limit = 14
-): CommentaryItem[] {
-  const items: CommentaryItem[] = balls.map((b) => {
-    const striker = playerName(b.striker, pm);
-    const bowler = playerName(b.bowler, pm);
-    let tone: CommentaryItem["tone"] = "run";
-    let title = `${b.runs_scored} run${b.runs_scored === 1 ? "" : "s"}`;
-    let desc = "";
-
-    if (b.is_wicket) {
-      tone = "wicket";
-      title = "OUT!";
-      desc = dismissalText(b, pm);
-    } else if (b.runs_scored === 6) {
-      tone = "six";
-      title = "SIX!";
-      desc = "Launched for a maximum.";
-    } else if (b.runs_scored === 4 || b.is_boundary) {
-      tone = "four";
-      title = "FOUR!";
-      desc = "Finds the gap — to the rope.";
-    } else if (b.is_wide) {
-      tone = "extra";
-      title = `Wide${b.extra_runs ? ` +${b.extra_runs}` : ""}`;
-      desc = "Down the leg side.";
-    } else if (b.is_noball) {
-      tone = "extra";
-      title = `No ball +${1 + b.runs_scored}`;
-      desc = "Overstepped.";
-    } else if (b.runs_scored === 0) {
-      tone = "dot";
-      title = "Dot ball";
-      desc = "No run.";
-    } else {
-      desc = `Pushed for a ${b.runs_scored === 1 ? "single" : b.runs_scored === 2 ? "brace" : "trio"}.`;
-    }
-
+  const names = Object.fromEntries(bowlingTeamPlayers.map((p) => [p.id, p.name]));
+  return order.map((id) => {
+    const { overRuns, overLegal, ...r } = s[id];
+    const maidens = Object.keys(overRuns).filter((ov) => overLegal[+ov] === 6 && overRuns[+ov] === 0).length;
     return {
-      id: b.id,
-      overBall: ballLocator(b.ball_number, b.over_number),
-      bowler,
-      striker,
-      title,
-      desc,
-      tone,
-      isBoundary: b.runs_scored === 4 || b.runs_scored === 6,
-      isWicket: b.is_wicket,
+      ...r,
+      name: names[id] ?? "—",
+      maidens,
+      oversText: ballsToOvers(r.legalBalls),
+      econ: r.legalBalls ? +((r.runs * 6) / r.legalBalls).toFixed(2) : 0,
     };
   });
-  return items.reverse().slice(0, limit);
 }
 
-/* ─── Current batsmen helper ─── */
+export function computeExtras(balls: Ball[]): ExtrasBreakdown {
+  const e = { wides: 0, noballs: 0, byes: 0, legbyes: 0, total: 0 };
+  for (const b of balls) {
+    if (b.is_wide) e.wides += 1 + b.extra_runs;
+    else {
+      if (b.is_noball) e.noballs += 1;
+      if (b.is_bye) e.byes += b.extra_runs;
+      if (b.is_legbye) e.legbyes += b.extra_runs;
+    }
+  }
+  e.total = e.wides + e.noballs + e.byes + e.legbyes;
+  return e;
+}
 
-export function currentBatters(balls: Ball[]): { strikerId: string | null; nonStrikerId: string | null } {
-  const last = balls[balls.length - 1];
-  if (!last) return { strikerId: null, nonStrikerId: null };
-  return { strikerId: last.striker, nonStrikerId: last.non_striker };
+export function computeFallOfWickets(balls: Ball[], pm: Record<string, Player>): WicketRow[] {
+  const rows: WicketRow[] = [];
+  let runs = 0;
+  for (const b of balls) {
+    runs += b.total_runs;
+    if (b.is_wicket) {
+      rows.push({
+        wkt: rows.length + 1,
+        playerOut: name(b.dismissed_player ?? b.striker, pm),
+        position: ballPosition(b),
+        teamScore: `${runs}/${rows.length + 1}`,
+      });
+    }
+  }
+  return rows;
+}
+
+export function buildCommentary(balls: Ball[], pm: Record<string, Player>, limit = 18): CommentaryItem[] {
+  return balls
+    .map((b): CommentaryItem => {
+      const base = { id: b.id, position: ballPosition(b), bowler: name(b.bowler, pm), striker: name(b.striker, pm) };
+      if (b.is_wicket) {
+        const who = name(b.dismissed_player ?? b.striker, pm);
+        return { ...base, tone: "wicket", title: "OUT", desc: `${who} ${dismissalText(b, pm)} — ${WICKET_LABEL[b.wicket_type ?? ""] ?? "out"}` };
+      }
+      if (b.is_boundary && b.runs_scored === 6) return { ...base, tone: "six", title: "SIX", desc: b.is_noball ? "Off a no-ball." : "" };
+      if (b.is_boundary && b.runs_scored === 4) return { ...base, tone: "four", title: "FOUR", desc: b.is_noball ? "Off a no-ball." : "" };
+      if (b.is_wide) return { ...base, tone: "extra", title: b.extra_runs ? `${b.extra_runs + 1} wides` : "Wide", desc: "" };
+      if (b.is_noball) return { ...base, tone: "extra", title: "No-ball", desc: b.total_runs > 1 ? `${b.total_runs} runs from it. Next ball is a free hit.` : "Next ball is a free hit." };
+      if (b.is_bye || b.is_legbye) return { ...base, tone: "extra", title: `${b.extra_runs} ${b.is_bye ? "bye" : "leg-bye"}${b.extra_runs === 1 ? "" : "s"}`, desc: "" };
+      if (b.runs_scored === 0) return { ...base, tone: "dot", title: "No run", desc: "" };
+      return { ...base, tone: "run", title: `${b.runs_scored} run${b.runs_scored === 1 ? "" : "s"}`, desc: "" };
+    })
+    .reverse()
+    .slice(0, limit);
 }

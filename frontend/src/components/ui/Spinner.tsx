@@ -15,7 +15,7 @@ export function PageLoader() {
            <Spinner className="h-10 w-10" />
            <div className="absolute -inset-4 bg-neon-cyan/20 blur-xl rounded-full animate-pulse" />
         </div>
-        <p className="text-[10px] font-black uppercase tracking-[.3em] text-ink-500 animate-pulse">Syncing Console Data...</p>
+        <p className="text-sm text-ink-500">Loading…</p>
       </div>
     </div>
   )

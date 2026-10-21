@@ -1,52 +1,53 @@
-import { type ReactNode } from 'react'
+import { type InputHTMLAttributes } from 'react'
 
-interface InputProps {
+interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'className'> {
   label: string
-  name?: string
-  type?: string
-  value: string | number
-  onChange: (e: React.ChangeEvent<HTMLInputElement>) => void
-  required?: boolean
-  placeholder?: string
-  autoFocus?: boolean
-  autoComplete?: string
   hint?: string
   className?: string
 }
 
-export function Input({
-  label,
-  name,
-  type = 'text',
-  value,
-  onChange,
-  required = false,
-  placeholder,
-  autoFocus = false,
-  autoComplete,
-  hint,
-  className = '',
-}: InputProps) {
+export function Input({ label, hint, className = '', id, name, ...props }: InputProps) {
+  const inputId = id ?? name ?? label.toLowerCase().replace(/\s+/g, '-')
   return (
-    <div className="space-y-2">
-      <div className="flex justify-between items-center">
-        <label className="block text-[11px] font-black uppercase tracking-[.2em] text-ink-400 ml-1">
+    <div className="space-y-1.5">
+      <div className="flex justify-between items-baseline">
+        <label htmlFor={inputId} className="block text-sm font-medium text-ink-300">
           {label}
         </label>
-        {hint && <span className="text-[9px] font-bold text-ink-600 uppercase tracking-widest">{hint}</span>}
+        {hint && <span className="text-xs text-ink-500">{hint}</span>}
       </div>
       <input
+        id={inputId}
         name={name}
-        type={type}
-        value={value}
-        onChange={onChange}
-        required={required}
-        placeholder={placeholder}
-        autoFocus={autoFocus}
-        autoComplete={autoComplete}
-        className={`w-full bg-white/[.03] border border-white/[.10] rounded-2xl px-5 py-4 text-sm text-white focus:outline-none focus:ring-2 focus:ring-neon-cyan/40 placeholder:text-ink-800 transition-all font-medium ${className}`}
+        {...props}
+        className={`w-full bg-white/[.04] border border-white/[.10] rounded-xl px-4 py-3 text-base text-white focus:outline-none focus:ring-2 focus:ring-neon-cyan/40 focus:border-neon-cyan/40 placeholder:text-ink-600 transition ${className}`}
       />
     </div>
   )
 }
 
+export function Select({
+  label, value, onChange, children, hint,
+}: {
+  label: string
+  value: string | number
+  onChange: (value: string) => void
+  children: React.ReactNode
+  hint?: string
+}) {
+  const id = label.toLowerCase().replace(/\s+/g, '-')
+  return (
+    <div className="space-y-1.5">
+      <label htmlFor={id} className="block text-sm font-medium text-ink-300">{label}</label>
+      <select
+        id={id}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full bg-ink-900 border border-white/[.10] rounded-xl px-4 py-3 text-base text-white focus:outline-none focus:ring-2 focus:ring-neon-cyan/40"
+      >
+        {children}
+      </select>
+      {hint && <p className="text-xs text-ink-500">{hint}</p>}
+    </div>
+  )
+}

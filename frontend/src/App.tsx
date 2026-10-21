@@ -1,72 +1,70 @@
-import { Routes, Route, Navigate } from "react-router-dom";
+import { useEffect } from "react";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { Toaster } from "react-hot-toast";
 import { useAuthStore } from "./store/authStore";
+import { restoreSession } from "./services/api";
+import { PageLoader } from "./components/ui/Spinner";
 import Home from "./pages/Home";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
+import ForgotPassword from "./pages/ForgotPassword";
+import ResetPassword from "./pages/ResetPassword";
+import VerifyEmail from "./pages/VerifyEmail";
 import Dashboard from "./pages/Dashboard";
 import TournamentDetail from "./pages/TournamentDetail";
 import MatchDetail from "./pages/MatchDetail";
 import LiveScoring from "./pages/LiveScoring";
 import PublicMatch from "./pages/PublicMatch";
+import PublicTournament from "./pages/PublicTournament";
+import PlayerProfile from "./pages/PlayerProfile";
 import PublicRegistration from "./pages/PublicRegistration";
+import NotFound from "./pages/NotFound";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  if (!isAuthenticated) return <Navigate to="/login" replace />;
+  const location = useLocation();
+  if (!isAuthenticated) {
+    return <Navigate to={`/login?next=${encodeURIComponent(location.pathname)}`} replace />;
+  }
   return <>{children}</>;
 }
 
 export default function App() {
+  const ready = useAuthStore((s) => s.ready);
+  useEffect(() => { restoreSession(); }, []);
+  if (!ready) return <PageLoader />;
+
   return (
     <>
-    <Toaster
-      position="top-right"
-      toastOptions={{
-        duration: 3000,
-        style: { fontSize: '14px', borderRadius: '10px', fontWeight: 500 },
-        success: { iconTheme: { primary: '#16a34a', secondary: '#fff' } },
-      }}
-    />
-    <Routes>
-      <Route path="/" element={<Home />} />
-      <Route path="/m/:id" element={<PublicMatch />} />
-      <Route path="/tournaments/:tournamentId/register" element={<PublicRegistration />} />
-      <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
-      <Route
-        path="/dashboard"
-        element={
-          <ProtectedRoute>
-            <Dashboard />
-          </ProtectedRoute>
-        }
+      <Toaster
+        position="top-center"
+        toastOptions={{
+          duration: 3500,
+          style: { fontSize: "14px", borderRadius: "12px", fontWeight: 500, background: "#141622", color: "#EBEEF5" },
+          success: { iconTheme: { primary: "#16a34a", secondary: "#fff" } },
+        }}
       />
-      <Route
-        path="/tournaments/:id"
-        element={
-          <ProtectedRoute>
-            <TournamentDetail />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/matches/:id"
-        element={
-          <ProtectedRoute>
-            <MatchDetail />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/matches/:id/live"
-        element={
-          <ProtectedRoute>
-            <LiveScoring />
-          </ProtectedRoute>
-        }
-      />
-    </Routes>
+      <Routes>
+        {/* Public */}
+        <Route path="/" element={<Home />} />
+        <Route path="/t/:id" element={<PublicTournament />} />
+        <Route path="/m/:id" element={<PublicMatch />} />
+        <Route path="/p/:id" element={<PlayerProfile />} />
+        <Route path="/tournaments/:tournamentId/register" element={<PublicRegistration />} />
+        <Route path="/login" element={<Login />} />
+        <Route path="/register" element={<Register />} />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password" element={<ResetPassword />} />
+        <Route path="/verify-email" element={<VerifyEmail />} />
+
+        {/* Organizer */}
+        <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
+        <Route path="/tournaments/:id" element={<ProtectedRoute><TournamentDetail /></ProtectedRoute>} />
+        <Route path="/matches/:id" element={<ProtectedRoute><MatchDetail /></ProtectedRoute>} />
+        <Route path="/matches/:id/live" element={<ProtectedRoute><LiveScoring /></ProtectedRoute>} />
+
+        <Route path="*" element={<NotFound />} />
+      </Routes>
     </>
   );
 }

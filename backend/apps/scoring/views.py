@@ -1,173 +1,165 @@
+from django.db.models import Q
+from django.shortcuts import get_object_or_404
 from rest_framework import status, views
-from rest_framework.permissions import IsAuthenticatedOrReadOnly
+from rest_framework.exceptions import ValidationError
+from rest_framework.permissions import IsAuthenticated, IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
 
-from apps.matches.models import Innings, Match
-from apps.matches.serializers import InningsSerializer
+from apps.matches.models import Match
+from apps.teams.models import Player
+from apps.tournament.access import get_public_tournament, get_scorable_match
 
-from .engine import record_ball, undo_last_ball, recalculate_innings_totals
+from . import engine
+from .live import build_live_state, match_version
 from .models import Ball
-from .serializers import BallInputSerializer, BallSerializer
+from .serializers import BallInputSerializer
+from .stats import compute_player_stats
 
 
-class RecordBallView(views.APIView):
-    """Record a ball-by-ball event during a match."""
-
-    def post(self, request, match_id):
-        match = Match.objects.get(id=match_id, tournament__created_by=request.user)
-
-        if match.status not in (Match.Status.IN_PROGRESS, Match.Status.TOSS, Match.Status.INNINGS_BREAK):
-            return Response(
-                {"error": "Match is not in progress."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Get active innings
-        active_innings = match.innings.filter(is_completed=False).first()
-        if not active_innings:
-            return Response(
-                {"error": "No active innings."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        serializer = BallInputSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        # Advance match status to IN_PROGRESS if at TOSS or INNINGS_BREAK
-        if match.status in (Match.Status.TOSS, Match.Status.INNINGS_BREAK):
-            match.status = Match.Status.IN_PROGRESS
-            match.save(update_fields=["status"])
-
-        ball, state = record_ball(active_innings, serializer.validated_data)
-
-        return Response({
-            "ball": BallSerializer(ball).data,
-            "innings": InningsSerializer(active_innings).data,
-            "state": state,
-        }, status=status.HTTP_201_CREATED)
+def _public_match(pk):
+    return get_object_or_404(Match.objects.select_related("tournament"), pk=pk, tournament__is_deleted=False)
 
 
-class RevertBallView(views.APIView):
-    """Delete all balls recorded after a specific ball (Rewind)."""
-
-    def post(self, request, match_id):
-        match = Match.objects.get(id=match_id, tournament__created_by=request.user)
-        ball_id = request.data.get("ball_id")
-        
-        try:
-            target_ball = Ball.objects.get(id=ball_id, innings__match=match)
-        except Ball.DoesNotExist:
-            return Response({"error": "Ball not found."}, status=404)
-
-        # Delete all balls recorded after this one in the same innings
-        Ball.objects.filter(
-            innings=target_ball.innings,
-            timestamp__gt=target_ball.timestamp
-        ).delete()
-        
-        # Optionally delete the target ball itself if requested, 
-        # but usually "revert to this point" means this ball is the LAST one.
-        # So we keep the target_ball and delete everything AFTER.
-
-        recalculate_innings_totals(target_ball.innings)
-        
-        # Reset match status if it was completed
-        if match.status in (Match.Status.COMPLETED, Match.Status.INNINGS_BREAK):
-            match.status = Match.Status.IN_PROGRESS
-            match.winner = None
-            match.result_summary = ""
-            match.save(update_fields=["status", "winner", "result_summary"])
-
-        return Response({
-            "message": "Match successfully rewound.",
-            "innings": InningsSerializer(target_ball.innings).data,
-        })
-
-
-class UndoBallView(views.APIView):
-    """Undo the last ball recorded in the active innings."""
-
-    def post(self, request, match_id):
-        match = Match.objects.get(id=match_id, tournament__created_by=request.user)
-        active_innings = match.innings.filter(is_completed=False).first()
-
-        if not active_innings:
-            # Try the last completed innings (in case we need to revert completion)
-            active_innings = match.innings.order_by("-innings_number").first()
-
-        if not active_innings:
-            return Response(
-                {"error": "No innings found."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        result = undo_last_ball(active_innings)
-        if not result:
-            return Response(
-                {"error": "No balls to undo."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # If match was completed or at innings break, revert status
-        if match.status in (Match.Status.COMPLETED, Match.Status.INNINGS_BREAK):
-            match.status = Match.Status.IN_PROGRESS
-            match.winner = None
-            match.result_summary = ""
-            match.save(update_fields=["status", "winner", "result_summary"])
-
-        return Response({
-            "undone_ball": result,
-            "innings": InningsSerializer(active_innings).data,
-        })
-
-
-class StartInningsView(views.APIView):
-    """Manually start the 2nd innings (after innings break)."""
-
-    def post(self, request, match_id):
-        match = Match.objects.get(id=match_id, tournament__created_by=request.user)
-
-        if match.status != Match.Status.INNINGS_BREAK:
-            return Response(
-                {"error": "Match is not at innings break."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        match.status = Match.Status.IN_PROGRESS
-        match.save(update_fields=["status"])
-
-        second_innings = match.innings.get(innings_number=2)
-        first_innings = match.innings.get(innings_number=1)
-
-        return Response({
-            "innings": InningsSerializer(second_innings).data,
-            "target": first_innings.total_runs + 1,
-        })
-
-
-class ScorecardView(views.APIView):
-    """Full scorecard for a match."""
+class LiveStateView(views.APIView):
+    """Full match state (teams, innings, every ball). Public."""
 
     permission_classes = [IsAuthenticatedOrReadOnly]
 
     def get(self, request, match_id):
-        from apps.matches.models import Match
-        from apps.matches.serializers import MatchSerializer, InningsSerializer
-        from .serializers import BallSerializer
-        
-        match = Match.objects.get(id=match_id)
-        innings_list = []
+        return Response(build_live_state(_public_match(match_id), request.user))
 
-        for inn in match.innings.all():
-            balls = Ball.objects.filter(innings=inn).select_related(
-                "striker", "non_striker", "bowler", "fielder", "dismissed_player"
-            )
-            innings_list.append({
-                "innings": InningsSerializer(inn).data,
-                "balls": BallSerializer(balls, many=True).data,
-            })
 
+class MatchVersionView(views.APIView):
+    """Tiny endpoint for polling: the version changes whenever anything in the match changes."""
+
+    permission_classes = [IsAuthenticatedOrReadOnly]
+
+    def get(self, request, match_id):
+        match = _public_match(match_id)
+        return Response({"version": match_version(match), "status": match.status})
+
+
+class RecordBallView(views.APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, match_id):
+        match = get_scorable_match(request.user, match_id)
+        serializer = BallInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        _, events = engine.record_ball(match, serializer.validated_data)
+        return Response(
+            {"events": events, "state": build_live_state(match, request.user)},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class UndoBallView(views.APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, match_id):
+        match = get_scorable_match(request.user, match_id)
+        undone = engine.undo_last_ball(match)
+        return Response({"undone_ball": undone, "state": build_live_state(match, request.user)})
+
+
+class RevertBallView(views.APIView):
+    """Rewind: delete every ball after `ball_id`."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, match_id):
+        match = get_scorable_match(request.user, match_id)
+        removed = engine.rewind_to(match, request.data.get("ball_id"))
+        return Response({"removed": removed, "state": build_live_state(match, request.user)})
+
+
+class CreaseView(views.APIView):
+    """Set any of striker_id / non_striker_id / bowler_id, or {"swap": true} to change ends."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, match_id):
+        match = get_scorable_match(request.user, match_id)
+        if request.data.get("swap"):
+            innings = engine.active_innings(match)
+            if innings is None:
+                raise ValidationError("No innings in progress.")
+            engine.set_crease(match, innings.non_striker_id, innings.striker_id, ...)
+        else:
+            kwargs = {
+                key: request.data[field]
+                for key, field in (
+                    ("striker_id", "striker_id"),
+                    ("non_striker_id", "non_striker_id"),
+                    ("bowler_id", "bowler_id"),
+                )
+                if field in request.data
+            }
+            engine.set_crease(match, **kwargs)
+        return Response(build_live_state(match, request.user))
+
+
+def _player_rows(stats, players):
+    rows = []
+    for p in players:
+        s = stats.get(p.id)
+        if not s:
+            continue
+        rows.append({"player_id": str(p.id), "name": p.name, "team_id": str(p.team_id),
+                     "team": p.team.name, **s})
+    return rows
+
+
+class TournamentStatsView(views.APIView):
+    """Leaderboards for a tournament. Public."""
+
+    permission_classes = [IsAuthenticatedOrReadOnly]
+
+    def get(self, request, tournament_id):
+        tournament = get_public_tournament(tournament_id)
+        stats = compute_player_stats(Ball.objects.filter(innings__match__tournament=tournament))
+        rows = _player_rows(stats, Player.objects.filter(team__tournament=tournament).select_related("team"))
+
+        batting = sorted([r for r in rows if r["innings"]],
+                         key=lambda r: (-r["runs"], -r["strike_rate"], r["balls"]))
+        bowling = sorted([r for r in rows if r["bowl_balls"]],
+                         key=lambda r: (-r["wickets"], r["economy"] if r["economy"] is not None else 99))
+        fielding = sorted([r for r in rows if r["catches"] + r["stumpings"] + r["run_outs"]],
+                          key=lambda r: -(r["catches"] + r["stumpings"] + r["run_outs"]))
+        mvp = sorted(rows, key=lambda r: -r["points"])
+        return Response({"batting": batting, "bowling": bowling, "fielding": fielding, "mvp": mvp})
+
+
+class PlayerProfileView(views.APIView):
+    """A player's tournament totals and match-by-match record. Public."""
+
+    permission_classes = [IsAuthenticatedOrReadOnly]
+
+    def get(self, request, player_id):
+        player = get_object_or_404(
+            Player.objects.select_related("team__tournament"), pk=player_id, team__tournament__is_deleted=False
+        )
+        balls = Ball.objects.filter(innings__match__tournament=player.team.tournament)
+        involved = balls.filter(
+            Q(striker=player) | Q(non_striker=player) | Q(bowler=player) | Q(fielder=player)
+        ).values_list("innings__match_id", flat=True).distinct()
+
+        matches = []
+        for match in Match.objects.filter(id__in=list(involved)).select_related("team1", "team2").order_by("match_number"):
+            s = compute_player_stats(balls.filter(innings__match=match)).get(player.id)
+            if s:
+                opponent = match.team2 if match.team1_id == player.team_id else match.team1
+                matches.append({
+                    "match_id": str(match.id), "match_number": match.match_number, "stage": match.stage,
+                    "opponent": opponent.name, "result": match.result_summary,
+                    "is_mom": match.mom_player_id == player.id, **s,
+                })
+        totals = compute_player_stats(balls).get(player.id)
         return Response({
-            "match": MatchSerializer(match).data,
-            "innings": innings_list,
+            "player": {"id": str(player.id), "name": player.name},
+            "team": {"id": str(player.team_id), "name": player.team.name},
+            "tournament": {"id": str(player.team.tournament_id), "name": player.team.tournament.name},
+            "totals": totals,
+            "matches": matches,
         })
+

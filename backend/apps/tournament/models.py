@@ -38,6 +38,15 @@ class Tournament(models.Model):
         blank=True,
         related_name="mot_awards",
     )
+    # Public self-registration is off until the organizer opens it.
+    registration_open = models.BooleanField(default=False)
+    # 0 = no limit on overs per bowler.
+    max_overs_per_bowler = models.PositiveIntegerField(default=0)
+    third_place_match = models.BooleanField(default=False)
+    # Co-scorers can run the toss and score matches, but cannot change setup.
+    scorers = models.ManyToManyField(
+        settings.AUTH_USER_MODEL, blank=True, related_name="scoring_tournaments"
+    )
 
     class Meta:
         db_table = "tournaments"
@@ -45,6 +54,14 @@ class Tournament(models.Model):
 
     def __str__(self):
         return self.name
+
+    def is_owner(self, user):
+        return user.is_authenticated and self.created_by_id == user.id
+
+    def can_score(self, user):
+        if not user.is_authenticated:
+            return False
+        return self.is_owner(user) or self.scorers.filter(id=user.id).exists()
 
 
 class Pool(models.Model):

@@ -7,13 +7,16 @@ django-filter==24.3
 # Authentication
 djangorestframework-simplejwt==5.4.0
 google-auth==2.49.2
-PyJWT==2.12.1
-facebook-sdk==3.1.0
-msal==1.36.0
+requests==2.33.1
 
 # Database
 psycopg2-binary==2.9.10
 dj-database-url==2.3.0
+
+# Live updates (WebSockets)
+channels==4.2.0
+daphne==4.1.2
+channels-redis==4.2.1
 
 # Excel Export
 openpyxl==3.1.5

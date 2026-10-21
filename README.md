@@ -40,7 +40,31 @@ npm install
 npm run dev
 ```
 
-Frontend available at: `http://localhost:5173`
+Frontend available at: `http://localhost:5173` (it proxies `/api` and the live-score WebSockets at `/ws` to the backend).
+
+`runserver` serves both HTTP and WebSockets (Daphne/Channels). In development live updates use an
+in-memory channel layer, so no Redis is needed.
+
+### Optional settings
+
+Copy `.env.example` to `.env` (backend) and set what you need:
+
+- **Google sign-in** — set `GOOGLE_CLIENT_ID` for the backend and `VITE_GOOGLE_CLIENT_ID` (same value) for the frontend.
+  Without it the Google button is simply hidden.
+- **Emails (account confirmation, password reset)** — in development they are printed to the backend console; set the `EMAIL_*` values to send real mail.
+  New organizers must confirm their email before creating tournaments (`REQUIRE_EMAIL_VERIFICATION=false` turns this off).
+- **HTTPS** — the login cookie is marked `Secure` in production. If you serve the Docker stack over plain http, set `AUTH_COOKIE_SECURE=false` or logins won't stick.
+
+### Tests
+
+```powershell
+cd backend
+python -m pytest tests        # scoring engine, standings/NRR, tournament flow, permissions, auth, WebSockets
+cd ../frontend
+npm test                     # offline-scoring rules
+npm run lint
+npm run build                # type-checks, then builds
+```
 
 ---
 
@@ -52,46 +76,44 @@ cp .env.example .env
 docker-compose up --build
 ```
 
-App will be available at `http://localhost` (Nginx serves frontend, proxies API to backend).
+App will be available at `http://localhost` (Nginx serves frontend, proxies API and WebSockets to backend).
+`DJANGO_SECRET_KEY` and `POSTGRES_PASSWORD` must be set in `.env` — production refuses to start with the defaults.
 
 ## Architecture
 
 ```
 Browser → Nginx (:80)
             ├── /           → React SPA (static files)
-            ├── /api/*      → Django + Gunicorn (:8000)
+            ├── /api/*      → Django on Daphne (:8000)
+            ├── /ws/*       → live score WebSockets (Channels, Redis between processes)
             └── /admin/*    → Django Admin
-                                  └── PostgreSQL (:5432)
+                                  └── PostgreSQL (internal only)
 ```
 
 ## Project Structure
 
 ```
 ├── backend/                # Django REST API
-│   ├── config/             # Settings (base/dev/prod), URLs, WSGI
+│   ├── config/             # Settings (base/dev/prod), URLs, ASGI
 │   └── apps/
-│       ├── users/          # Auth (JWT register/login/refresh)
+│       ├── users/          # Auth (JWT, Google sign-in, password reset)
 │       ├── tournament/     # Tournament + Pool models & APIs
 │       ├── teams/          # Team + Player models & APIs
 │       ├── matches/        # Match + Innings + scheduling + toss
-│       ├── scoring/        # Ball-by-ball engine + scorecard
+│       ├── scoring/        # Ball-by-ball engine, live state, stats & awards
 │       └── export/         # Excel export (openpyxl)
+├── backend/tests/          # pytest suite
 ├── frontend/               # React + TypeScript + Vite
 │   └── src/
-│       ├── pages/          # Route-level page components
-│       │   ├── public/     # Spectator Views (No Auth, Cinematic UI)
-│       │   │   ├── Home.tsx
-│       │   │   ├── PublicTournament.tsx
-│       │   │   └── MatchCenter.tsx
-│       │   └── admin/      # Organizer Views (Auth Required)
-│       │       ├── Dashboard.tsx
-│       │       ├── ManageTournament.tsx
-│       │       └── MatchScoring.tsx
+│       ├── pages/          # Public: Home, PublicTournament, PublicMatch, PlayerProfile, PublicRegistration
+│       │                   # Organizer: Dashboard, TournamentDetail, MatchDetail, LiveScoring (scoring console)
+│       ├── components/     # UI kit, scorecard, standings, bracket, leaderboards
+│       ├── lib/            # Cricket helpers, scorecard maths, live-update hook
 │       ├── store/          # Zustand auth store
 │       ├── services/       # Axios API client
 │       └── types/          # TypeScript interfaces
 ├── nginx/                  # Nginx config for Docker
-├── Dockerfile.backend      # Python 3.12 + Gunicorn
+├── Dockerfile.backend      # Python 3.12 + Daphne
 ├── Dockerfile.frontend     # Node build + Nginx serve
 ├── docker-compose.yml      # Full stack orchestration
 └── docs/

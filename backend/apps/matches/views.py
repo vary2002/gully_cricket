@@ -1,369 +1,237 @@
-from itertools import combinations
-
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import generics, status, views
-from rest_framework.permissions import IsAuthenticatedOrReadOnly
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.permissions import IsAuthenticated, IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
 
+from apps.tournament.access import get_public_tournament, get_scorable_match
+from apps.tournament.lifecycle import on_match_result_changed
 from apps.tournament.models import Tournament
 
-from .models import Innings, Match
-from .serializers import MatchSerializer, TossSerializer
+from .models import Innings, Match, SuperOver
+from .serializers import MatchSerializer, SuperOverInputSerializer, TossSerializer
+
+FINISHED = (Match.Status.COMPLETED, Match.Status.FORFEITED, Match.Status.ABANDONED)
+
+
+def _match_qs():
+    return Match.objects.filter(tournament__is_deleted=False).select_related(
+        "tournament", "team1", "team2", "pool", "winner"
+    ).prefetch_related("innings", "super_overs")
+
+
+def _owned_match(user, pk):
+    match = get_object_or_404(_match_qs(), pk=pk)
+    if not match.tournament.is_owner(user):
+        raise PermissionDenied("Only the tournament organizer can do this.")
+    return match
+
+
+def _response(match, code=status.HTTP_200_OK):
+    return Response(MatchSerializer(_match_qs().get(pk=match.pk)).data, status=code)
 
 
 class MatchListView(generics.ListAPIView):
     serializer_class = MatchSerializer
     permission_classes = [IsAuthenticatedOrReadOnly]
+    pagination_class = None
 
     def get_queryset(self):
-        return Match.objects.filter(
-            tournament_id=self.kwargs["tournament_id"],
-        ).select_related("team1", "team2", "pool", "winner").prefetch_related("innings")
+        tournament = get_public_tournament(self.kwargs["tournament_id"])
+        return _match_qs().filter(tournament=tournament)
 
 
-class MatchDetailView(generics.RetrieveAPIView):
+class MatchFeedView(views.APIView):
+    """Home page feed across all tournaments: live now, coming up next, latest results."""
+
+    permission_classes = [IsAuthenticatedOrReadOnly]
+
+    def get(self, request):
+        qs = _match_qs()
+        live = qs.filter(status__in=[Match.Status.TOSS, Match.Status.IN_PROGRESS, Match.Status.INNINGS_BREAK])
+        upcoming = qs.filter(status=Match.Status.SCHEDULED, scheduled_at__gte=timezone.now()).order_by("scheduled_at")
+        recent = qs.filter(status__in=FINISHED).order_by("-updated_at")
+        return Response({
+            "live": MatchSerializer(live.order_by("-updated_at")[:20], many=True).data,
+            "upcoming": MatchSerializer(upcoming[:8], many=True).data,
+            "recent": MatchSerializer(recent[:8], many=True).data,
+        })
+
+
+class MatchDetailView(generics.RetrieveUpdateAPIView):
+    """GET is public. PATCH (organizer) can set scheduled_at, venue and overs."""
+
     serializer_class = MatchSerializer
     permission_classes = [IsAuthenticatedOrReadOnly]
 
     def get_queryset(self):
-        return Match.objects.all().select_related("team1", "team2", "pool", "winner").prefetch_related("innings")
+        return _match_qs()
 
-
-class GenerateFixturesView(views.APIView):
-    """Auto-generate round-robin fixtures for all pools."""
-
-    def post(self, request, tournament_id):
-        tournament = Tournament.objects.get(
-            id=tournament_id, created_by=request.user, is_deleted=False
-        )
-        if tournament.status != Tournament.Status.SETUP:
-            return Response(
-                {"error": "Fixtures can only be generated during setup."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Auto-assign unassigned teams to pools in round-robin order
-        pools = list(tournament.pools.order_by("name"))
-        if not pools:
-            return Response(
-                {"error": "No pools found for this tournament."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        unassigned_teams = list(tournament.teams.filter(pool__isnull=True).order_by("name"))
-        for i, team in enumerate(unassigned_teams):
-            team.pool = pools[i % len(pools)]
-            team.save(update_fields=["pool"])
-
-        match_number = 1
-        created = []
-        for pool in tournament.pools.all():
-            teams = list(pool.teams.all())
-            for team1, team2 in combinations(teams, 2):
-                match = Match.objects.create(
-                    tournament=tournament,
-                    team1=team1,
-                    team2=team2,
-                    pool=pool,
-                    stage=Match.Stage.POOL,
-                    match_number=match_number,
-                )
-                created.append(match.id)
-                match_number += 1
-
-        # Transition tournament to pool stage
-        tournament.status = Tournament.Status.POOL_STAGE
-        tournament.save(update_fields=["status"])
-
-        return Response(
-            {"detail": f"Generated {len(created)} matches.", "match_ids": created},
-            status=status.HTTP_201_CREATED,
-        )
-
-
-class GenerateKnockoutsView(views.APIView):
-    """Transition to knockouts and generate semi-finals based on standings."""
-
-    def post(self, request, tournament_id):
-        tournament = Tournament.objects.get(
-            id=tournament_id, created_by=request.user, is_deleted=False
-        )
-        if tournament.status != Tournament.Status.POOL_STAGE:
-            return Response(
-                {"error": "Can only generate knockouts from pool stage."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        # Ensure all pool matches are completed
-        uncompleted = Match.objects.filter(
-            tournament=tournament,
-            stage=Match.Stage.POOL
-        ).exclude(
-            status__in=[Match.Status.COMPLETED, Match.Status.FORFEITED, Match.Status.ABANDONED]
-        ).count()
-
-        if uncompleted > 0:
-            return Response(
-                {"error": f"{uncompleted} pool match(es) still uncompleted."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        from apps.tournament.views import StandingsView
-        standings_data = StandingsView().get(request, tournament_id).data
-
-        # Find semi-final matchups
-        matchups = []
-        pools = sorted(standings_data, key=lambda p: p["pool"]["name"])
-        pool_count = len(pools)
-
-        if pool_count == 1:
-            teams = pools[0]["standings"]
-            if len(teams) < 4:
-                return Response({"error": "Need at least 4 teams for knockouts."}, status=400)
-            matchups.append((teams[0]["id"], teams[3]["id"]))
-            matchups.append((teams[1]["id"], teams[2]["id"]))
-        elif pool_count == 2:
-            t1 = pools[0]["standings"]
-            t2 = pools[1]["standings"]
-            if len(t1) < 2 or len(t2) < 2:
-                return Response({"error": "Need at least 2 teams per pool for knockouts."}, status=400)
-            matchups.append((t1[0]["id"], t2[1]["id"]))
-            matchups.append((t2[0]["id"], t1[1]["id"]))
-        elif pool_count == 4:
-            t1, t2, t3, t4 = [p["standings"] for p in pools]
-            if len(t1) < 1 or len(t2) < 1 or len(t3) < 1 or len(t4) < 1:
-                return Response({"error": "Need at least 1 team per pool for knockouts."}, status=400)
-            matchups.append((t1[0]["id"], t2[0]["id"]))
-            matchups.append((t3[0]["id"], t4[0]["id"]))
-        else:
-            return Response({"error": "Unsupported pool count for knockouts."}, status=400)
-
-        # Get max match number
-        last_match = Match.objects.filter(tournament=tournament).order_by("-match_number").first()
-        match_num = getattr(last_match, "match_number", 0)
-
-        from apps.teams.models import Team
-        created = []
-        for t1_id, t2_id in matchups:
-            match_num += 1
-            m = Match.objects.create(
-                tournament=tournament,
-                team1=Team.objects.get(id=t1_id),
-                team2=Team.objects.get(id=t2_id),
-                stage=Match.Stage.SEMI_FINAL,
-                match_number=match_num,
-            )
-            created.append(m.id)
-
-        tournament.status = Tournament.Status.KNOCKOUTS
-        tournament.save(update_fields=["status"])
-
-        return Response({
-            "detail": f"Generated {len(created)} semi-final matches.",
-            "match_ids": created
-        }, status=status.HTTP_201_CREATED)
+    def check_object_permissions(self, request, obj):
+        super().check_object_permissions(request, obj)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not obj.tournament.is_owner(request.user):
+            raise PermissionDenied("Only the tournament organizer can edit match details.")
 
 
 class TossView(views.APIView):
-    """Record toss result for a match."""
+    """Record (or redo, before the first ball) the toss."""
 
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
     def post(self, request, pk):
-        match = Match.objects.get(
-            id=pk, tournament__created_by=request.user
-        )
+        match = get_scorable_match(request.user, pk)
+        if match.tournament.status == Tournament.Status.SETUP:
+            raise ValidationError("Generate fixtures before starting matches.")
         if match.status not in (Match.Status.SCHEDULED, Match.Status.TOSS):
-            return Response(
-                {"error": "Toss can only be done for scheduled matches."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+            raise ValidationError("The toss can only be done before the match starts.")
+        if match.innings.filter(balls__isnull=False).exists():
+            raise ValidationError("Balls have already been bowled — the toss can't be changed.")
 
         serializer = TossSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-
-        toss_winner_id = serializer.validated_data["toss_winner_id"]
+        winner_id = serializer.validated_data["toss_winner_id"]
         decision = serializer.validated_data["decision"]
+        if winner_id not in (match.team1_id, match.team2_id):
+            raise ValidationError("Toss winner must be one of the two teams.")
+        other_id = match.team2_id if winner_id == match.team1_id else match.team1_id
+        batting, bowling = (winner_id, other_id) if decision == Match.TossDecision.BAT else (other_id, winner_id)
 
-        if str(toss_winner_id) not in (str(match.team1_id), str(match.team2_id)):
-            return Response(
-                {"error": "Toss winner must be one of the two teams."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        match.toss_winner_id = toss_winner_id
-        match.toss_decision = decision
-        match.status = Match.Status.TOSS
-
-        # Determine batting/bowling for innings 1
-        if decision == Match.TossDecision.BAT:
-            batting_team_id = toss_winner_id
-            bowling_team_id = (
-                match.team2_id if str(toss_winner_id) == str(match.team1_id) else match.team1_id
-            )
-        else:
-            bowling_team_id = toss_winner_id
-            batting_team_id = (
-                match.team2_id if str(toss_winner_id) == str(match.team1_id) else match.team1_id
-            )
-
+        match.innings.all().delete()
+        Innings.objects.create(match=match, innings_number=1, batting_team_id=batting, bowling_team_id=bowling)
+        Innings.objects.create(match=match, innings_number=2, batting_team_id=bowling, bowling_team_id=batting)
+        match.toss_winner_id, match.toss_decision, match.status = winner_id, decision, Match.Status.TOSS
         match.save(update_fields=["toss_winner", "toss_decision", "status"])
-
-        # Create both innings
-        Innings.objects.create(
-            match=match, innings_number=1,
-            batting_team_id=batting_team_id, bowling_team_id=bowling_team_id,
-        )
-        Innings.objects.create(
-            match=match, innings_number=2,
-            batting_team_id=bowling_team_id, bowling_team_id=batting_team_id,
-        )
-
-        match.refresh_from_db()
-        return Response(MatchSerializer(match).data)
+        _touch(match)
+        return _response(match)
 
 
 class StartInningsView(views.APIView):
-    """Transition from innings break to the second innings."""
+    """Start the chase: {striker_id, non_striker_id, bowler_id}."""
+
+    permission_classes = [IsAuthenticated]
 
     def post(self, request, pk):
-        match = Match.objects.get(id=pk, tournament__created_by=request.user)
-        if match.status != Match.Status.INNINGS_BREAK:
-            return Response(
-                {"error": "Match is not in an innings break."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        innings2 = match.innings.filter(innings_number=2).first()
-        if not innings2:
-            return Response(
-                {"error": "Second innings not found."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        match.status = Match.Status.IN_PROGRESS
-        match.save(update_fields=["status"])
-        return Response(MatchSerializer(match).data)
+        from apps.scoring.engine import start_second_innings
+
+        match = get_scorable_match(request.user, pk)
+        start_second_innings(
+            match,
+            request.data.get("striker_id"),
+            request.data.get("non_striker_id"),
+            request.data.get("bowler_id"),
+        )
+        return _response(match)
 
 
 class ForfeitView(views.APIView):
-    """Forfeit a match."""
+    """Award the match to the other side: {forfeiting_team_id}."""
 
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
     def post(self, request, pk):
-        match = Match.objects.get(id=pk, tournament__created_by=request.user)
-        forfeiting_team_id = request.data.get("forfeiting_team_id")
-
-        if str(forfeiting_team_id) not in (str(match.team1_id), str(match.team2_id)):
-            return Response(
-                {"error": "Forfeiting team must be one of the two teams."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        match.status = Match.Status.FORFEITED
-        match.winner_id = (
-            match.team2_id if str(forfeiting_team_id) == str(match.team1_id) else match.team1_id
-        )
-        match.result_summary = f"{match.winner.name} won by forfeit"
+        match = _owned_match(request.user, pk)
+        if match.status in FINISHED:
+            raise ValidationError("This match already has a result.")
+        forfeiting = str(request.data.get("forfeiting_team_id"))
+        if forfeiting not in (str(match.team1_id), str(match.team2_id)):
+            raise ValidationError("Forfeiting team must be one of the two teams.")
+        winner = match.team2 if forfeiting == str(match.team1_id) else match.team1
+        match.status, match.winner = Match.Status.FORFEITED, winner
+        match.result_summary = f"{winner.name} won by forfeit"
         match.save(update_fields=["status", "winner", "result_summary"])
+        on_match_result_changed(match)
+        _touch(match)
+        return _response(match)
 
-        return Response(MatchSerializer(match).data)
 
+class AbandonView(views.APIView):
+    """No result (rain, bad light…). Pool matches only — each side gets a point."""
 
-class SuperOverStartView(views.APIView):
-    """Start a super over for a tied knockout match."""
+    permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, pk):
-        match = Match.objects.get(id=pk, tournament__created_by=request.user)
-        
+        match = _owned_match(request.user, pk)
+        if match.status in FINISHED:
+            raise ValidationError("This match already has a result.")
+        if match.stage != Match.Stage.POOL:
+            raise ValidationError(
+                "Knockout matches need a winner. Reduce the overs, play a super over, or record a forfeit."
+            )
+        match.status, match.winner = Match.Status.ABANDONED, None
+        match.result_summary = "No result — match abandoned"
+        match.save(update_fields=["status", "winner", "result_summary"])
+        _touch(match)
+        return _response(match)
+
+
+class SuperOverView(views.APIView):
+    """Record a super over for a tied knockout: {team1_runs, team2_runs}."""
+
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        match = get_scorable_match(request.user, pk)
         if match.stage == Match.Stage.POOL:
-            return Response({"error": "Super Over is only for knockout matches."}, status=400)
-            
-        from .models import SuperOver
-        so_round = match.super_overs.count() + 1
-        so = SuperOver.objects.create(match=match, round=so_round)
-        
-        match.status = Match.Status.IN_PROGRESS
-        match.winner = None
-        match.save(update_fields=["status", "winner"])
-        
-        return Response({"id": so.id, "round": so.round, "message": f"Started Super Over {so.round}"}, status=201)
+            raise ValidationError("Super overs are only for knockout matches.")
+        if match.status != Match.Status.COMPLETED or match.winner_id:
+            raise ValidationError("A super over is only needed when a knockout match is tied.")
 
-
-class SuperOverBallView(views.APIView):
-    """Record runs in a super over."""
-
-    def post(self, request, pk):
-        match = Match.objects.get(id=pk, tournament__created_by=request.user)
-        from .models import SuperOver
-        so = match.super_overs.last()
-        
-        if not so:
-            return Response({"error": "No active super over."}, status=400)
-            
-        team_id = request.data.get("team_id")
-        runs = request.data.get("runs", 0)
-        
-        if str(team_id) == str(match.team1_id):
-            so.team1_runs += int(runs)
-        elif str(team_id) == str(match.team2_id):
-            so.team2_runs += int(runs)
-        else:
-            return Response({"error": "Invalid team ID."}, status=400)
-            
-        so.save(update_fields=["team1_runs", "team2_runs"])
-        
-        # Check if match should end based on super over completion
-        end_match = request.data.get("end_match", False)
-        if end_match:
-            if so.team1_runs > so.team2_runs:
-                so.winner = match.team1
-                match.winner = match.team1
-                match.result_summary = f"{match.team1.name} won by Super Over"
-            elif so.team2_runs > so.team1_runs:
-                so.winner = match.team2
-                match.winner = match.team2
-                match.result_summary = f"{match.team2.name} won by Super Over"
-            else:
-                return Response({"message": "Super Over tied. Start another round.", "so": {"team1_runs": so.team1_runs, "team2_runs": so.team2_runs}})
-                
-            so.save(update_fields=["winner"])
-            match.status = Match.Status.COMPLETED
-            match.save(update_fields=["winner", "result_summary", "status"])
-            
-        return Response({
-            "so_id": so.id,
-            "team1_runs": so.team1_runs,
-            "team2_runs": so.team2_runs,
-            "match_completed": match.status == Match.Status.COMPLETED
-        })
+        serializer = SuperOverInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        r1, r2 = serializer.validated_data["team1_runs"], serializer.validated_data["team2_runs"]
+        winner = match.team1 if r1 > r2 else match.team2 if r2 > r1 else None
+        SuperOver.objects.create(
+            match=match, round=match.super_overs.count() + 1, team1_runs=r1, team2_runs=r2, winner=winner,
+        )
+        if winner:
+            match.winner = winner
+            match.result_summary = f"Match tied — {winner.name} won the super over"
+            match.save(update_fields=["winner", "result_summary"])
+            on_match_result_changed(match)
+        _touch(match)
+        return _response(match, status.HTTP_201_CREATED)
 
 
 class MOMRecommendationView(views.APIView):
-    """Get Man of the Match recommendation."""
+    permission_classes = [IsAuthenticatedOrReadOnly]
 
     def get(self, request, pk):
-        match = Match.objects.get(id=pk)
         from apps.scoring.awards import get_recommended_mom
         from apps.teams.models import Player
         from apps.teams.serializers import PlayerSerializer
-        
+
+        match = get_object_or_404(_match_qs(), pk=pk)
         player_id = get_recommended_mom(match)
         if not player_id:
             return Response({"player": None})
-            
-        player = Player.objects.get(id=player_id)
-        return Response({"player": PlayerSerializer(player).data})
+        return Response({"player": PlayerSerializer(Player.objects.get(id=player_id)).data})
 
 
 class MOMOverrideView(views.APIView):
-    """Override Man of the Match selection."""
+    """Organizer picks the Man of the Match: {mom_player_id}."""
+
+    permission_classes = [IsAuthenticated]
 
     def patch(self, request, pk):
-        match = Match.objects.get(id=pk, tournament__created_by=request.user)
-        player_id = request.data.get("mom_player_id")
-        
         from apps.teams.models import Player
-        player = Player.objects.get(id=player_id)
-        
-        # Validation: player must belong to one of the teams in the match
+
+        match = _owned_match(request.user, pk)
+        player = get_object_or_404(Player, id=request.data.get("mom_player_id"))
         if player.team_id not in (match.team1_id, match.team2_id):
-            return Response({"error": "Player must be from one of the match teams."}, status=400)
-            
+            raise ValidationError("Player must be from one of the match teams.")
         match.mom_player = player
         match.save(update_fields=["mom_player"])
-        
-        return Response(MatchSerializer(match).data)
+        _touch(match)
+        return _response(match)
+
+
+def _touch(match):
+    from apps.scoring.engine import touch
+
+    touch(match)
