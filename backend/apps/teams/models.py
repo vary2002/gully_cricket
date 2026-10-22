@@ -40,7 +40,7 @@ class Player(models.Model):
     class Meta:
         db_table = "players"
         unique_together = ("name", "team")
-        ordering = ["name"]
+        ordering = ["created_at"]  # the order they were entered (captain first)
 
     def __str__(self):
         return f"{self.name} ({self.team.name})"

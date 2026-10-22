@@ -38,13 +38,28 @@ def test_refresh_cookie_rotates_and_logout_blacklists(anon, owner):
     rotated = anon.cookies["gc_refresh"].value
     assert rotated != first
 
-    anon.cookies["gc_refresh"] = first  # the old token was blacklisted on rotation
-    assert anon.post("/api/auth/refresh/").status_code == 401
+    # The new cookie got lost (flaky signal): the old one still works for a minute
+    # and hands back the same replacement instead of logging the user out.
+    anon.cookies["gc_refresh"] = first
+    r = anon.post("/api/auth/refresh/")
+    assert r.status_code == 200 and anon.cookies["gc_refresh"].value == rotated
 
     anon.cookies["gc_refresh"] = rotated
     r = anon.post("/api/auth/logout/")
     assert r.status_code == 205 and r.cookies["gc_refresh"].value == ""
-    anon.cookies["gc_refresh"] = rotated
+    for token in (rotated, first):  # logging out ends it, grace window or not
+        anon.cookies["gc_refresh"] = token
+        assert anon.post("/api/auth/refresh/").status_code == 401
+
+
+def test_old_refresh_token_stops_working_after_the_grace_window(anon, owner):
+    from django.core.cache import cache
+
+    anon.post("/api/auth/login/", {"email": owner.email, "password": "pw-Secret-123"}, format="json")
+    first = anon.cookies["gc_refresh"].value
+    anon.post("/api/auth/refresh/")
+    cache.clear()  # the grace window has passed
+    anon.cookies["gc_refresh"] = first
     assert anon.post("/api/auth/refresh/").status_code == 401
 
 

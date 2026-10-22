@@ -83,6 +83,14 @@ ASGI_APPLICATION = "config.asgi.application"
 # ---------------------------------------------------------------------------
 
 REDIS_URL = config("REDIS_URL", default="")
+# Shared cache (rate limits, login grace window) across processes when Redis is available.
+CACHES = {
+    "default": (
+        {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": REDIS_URL}
+        if REDIS_URL
+        else {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+    )
+}
 CHANNEL_LAYERS = {
     "default": (
         {"BACKEND": "channels_redis.core.RedisChannelLayer", "CONFIG": {"hosts": [REDIS_URL]}}
@@ -162,6 +170,9 @@ REQUIRE_EMAIL_VERIFICATION = config("REQUIRE_EMAIL_VERIFICATION", default=True, 
 AUTH_REFRESH_COOKIE = "gc_refresh"
 AUTH_COOKIE_PATH = "/api/auth/"
 AUTH_COOKIE_SECURE = config("AUTH_COOKIE_SECURE", default=not DEBUG, cast=bool)
+# A just-replaced refresh token keeps working this long, so a new cookie lost on a
+# flaky connection doesn't log the user out.
+AUTH_REFRESH_REUSE_GRACE_SECONDS = config("AUTH_REFRESH_REUSE_GRACE_SECONDS", default=60, cast=int)
 
 # Public URL of the React app, used in emailed links.
 FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173").rstrip("/")

@@ -19,7 +19,10 @@ export function StandingsTable({ pools, qualify }: { pools: PoolStandings[]; qua
                 <tr className="text-ink-500 text-xs border-b border-white/5">
                   <th className="py-3 pl-4 pr-2 text-left w-8">#</th>
                   <th className="py-3 px-2 text-left">Team</th>
-                  {['P', 'W', 'L', 'T', 'NR'].map((h) => <th key={h} className="py-3 px-2 text-center">{h}</th>)}
+                  {['P', 'W', 'L', 'T', 'NR'].map((h) => (
+                    // Ties and no-results are rare: hide them on phones so NRR fits.
+                    <th key={h} className={`py-3 px-2 text-center ${h === 'T' || h === 'NR' ? 'hidden sm:table-cell' : ''}`}>{h}</th>
+                  ))}
                   <th className="py-3 px-2 text-center">Pts</th>
                   <th className="py-3 pl-2 pr-4 text-right">NRR</th>
                 </tr>
@@ -29,7 +32,7 @@ export function StandingsTable({ pools, qualify }: { pools: PoolStandings[]; qua
                   <tr key={r.id} className={`border-b last:border-0 border-white/[.04] ${r.pos <= qualify ? 'bg-emerald-500/[.06]' : ''}`}>
                     <td className="py-3 pl-4 pr-2 text-ink-400">{r.pos}</td>
                     <td className="py-3 px-2">
-                      <div className="flex items-center gap-2.5 min-w-[140px]">
+                      <div className="flex items-center gap-2.5 min-w-[120px]">
                         <TeamBadge name={r.name} size="xs" />
                         <span className="font-medium text-white">{r.name}</span>
                       </div>
@@ -37,8 +40,8 @@ export function StandingsTable({ pools, qualify }: { pools: PoolStandings[]; qua
                     <td className="py-3 px-2 text-center text-ink-300">{r.P}</td>
                     <td className="py-3 px-2 text-center text-emerald-400">{r.W}</td>
                     <td className="py-3 px-2 text-center text-rose-400">{r.L}</td>
-                    <td className="py-3 px-2 text-center text-ink-300">{r.T}</td>
-                    <td className="py-3 px-2 text-center text-ink-300">{r.NR}</td>
+                    <td className="py-3 px-2 text-center text-ink-300 hidden sm:table-cell">{r.T}</td>
+                    <td className="py-3 px-2 text-center text-ink-300 hidden sm:table-cell">{r.NR}</td>
                     <td className="py-3 px-2 text-center font-bold text-white">{r.Pts}</td>
                     <td className={`py-3 pl-2 pr-4 text-right ${r.NRR >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                       {r.NRR >= 0 ? '+' : ''}{r.NRR.toFixed(3)}

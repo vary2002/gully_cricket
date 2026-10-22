@@ -109,6 +109,13 @@ export default function TournamentDetail() {
   const isSetup = tournament.status === 'SETUP'
   const activeTab: Tab = tab ?? (isSetup ? 'teams' : 'matches')
   const step = STEP_INFO[nextStep]
+  // Fixtures need enough teams, each with at least 2 players. Say what's missing instead of failing.
+  const minTeams = Math.max(4, 2 * tournament.pool_count)
+  const shortTeam = teams.find((t) => t.player_count < 2)
+  const notReady = nextStep !== 'generate_fixtures' ? null
+    : teams.length < minTeams ? `Add at least ${minTeams} teams first (${teams.length} so far).`
+      : shortTeam ? `${shortTeam.name} needs at least 2 players.` : null
+  const labelFor = (m: Match) => (tournament.pool_count === 1 ? 'League' : m.pool ? poolName[m.pool] : undefined)
   const registrationLink = `${window.location.origin}/tournaments/${tournament.id}/register`
   const publicLink = `${window.location.origin}/t/${tournament.id}`
 
@@ -168,12 +175,18 @@ export default function TournamentDetail() {
             <p className="text-ink-300 text-sm mt-1">{step.body}</p>
           </div>
           {owner && step.action && (
-            <Button size="lg" loading={busy} onClick={() => {
-              if (step.confirm && !window.confirm(step.confirm)) return
-              act(() => api.post(`/tournaments/${id}/${step.endpoint}/`), 'Done!').then((ok) => ok && setTab('matches'))
-            }}>
-              {step.action} <ArrowRight className="w-4 h-4" />
-            </Button>
+            <div className="flex flex-col items-stretch md:items-end gap-2 shrink-0">
+              <Button size="lg" loading={busy} disabled={!!notReady} onClick={() => {
+                if (step.confirm && !window.confirm(step.confirm)) return
+                act(async () => {
+                  const res = await api.post(`/tournaments/${id}/${step.endpoint}/`)
+                  toast.success(res.data.detail)
+                }).then((ok) => ok && setTab('matches'))
+              }}>
+                {step.action} <ArrowRight className="w-4 h-4" />
+              </Button>
+              {notReady && <p className="text-sm text-amber-200">{notReady}</p>}
+            </div>
           )}
         </div>
 
@@ -204,7 +217,7 @@ export default function TournamentDetail() {
                     if (!newTeam.trim()) return
                     act(() => api.post(`/tournaments/${id}/teams/`, { name: newTeam }), 'Team added').then((ok) => ok && setNewTeam(''))
                   }}>
-                    <input value={newTeam} onChange={(e) => setNewTeam(e.target.value)} placeholder="Team name, e.g. Royal Strikers"
+                    <input value={newTeam} onChange={(e) => setNewTeam(e.target.value)} placeholder="Team name"
                       maxLength={100} className="flex-1 min-w-0 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-base focus:outline-none focus:ring-2 focus:ring-neon-cyan/40" />
                     <Button type="submit" loading={busy}>Add team</Button>
                   </form>
@@ -276,15 +289,16 @@ export default function TournamentDetail() {
                 if (!list.length) return null
                 return (
                   <div key={stage} className="space-y-3">
-                    <h2 className="font-display font-semibold text-ink-300">{stage === 'POOL' ? 'Pool matches' : STAGE_LABEL[stage]}</h2>
+                    <h2 className="font-display font-semibold text-ink-300">{stage === 'POOL' ? (tournament.pool_count === 1 ? 'League matches' : 'Pool matches') : STAGE_LABEL[stage]}</h2>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       {list.map((m) => (
-                        <div key={m.id} className="relative">
-                          <MatchListItem match={m} to={`/matches/${m.id}`} poolName={m.pool ? poolName[m.pool] : undefined} />
+                        <div key={m.id} className="space-y-1">
+                          <MatchListItem match={m} to={`/matches/${m.id}`} poolName={labelFor(m)} />
                           {owner && m.status === 'SCHEDULED' && (
-                            <button onClick={() => setScheduling(m)} aria-label="Set time and ground"
-                              className="absolute bottom-3 right-3 p-2 rounded-lg bg-white/5 hover:bg-white/10 text-ink-300">
-                              <CalendarClock className="w-4 h-4" />
+                            <button onClick={() => setScheduling(m)}
+                              className="flex items-center gap-1.5 text-xs text-ink-400 hover:text-white px-2 py-1.5">
+                              <CalendarClock className="w-3.5 h-3.5" />
+                              {m.scheduled_at || m.venue ? 'Change time & ground' : 'Set time & ground'}
                             </button>
                           )}
                         </div>
@@ -361,7 +375,7 @@ function SquadModal({ team, max, onClose, act, onRename }: {
           <form className="space-y-3" onSubmit={(e) => {
             e.preventDefault()
             if (!names.length) return
-            act(() => api.post(`/teams/${team.id}/players/`, { names }), `${names.length} player(s) added`).then((ok) => ok && setText(''))
+            act(() => api.post(`/teams/${team.id}/players/`, { names }), `Added ${names.length} player${names.length === 1 ? '' : 's'} to ${team.name}`).then((ok) => ok && setText(''))
           }}>
             <label className="block text-sm text-ink-300" htmlFor="squad-names">
               Add players — one name per line (or separated by commas). {room} place{room === 1 ? '' : 's'} left.

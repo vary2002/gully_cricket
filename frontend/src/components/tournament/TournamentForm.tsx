@@ -31,8 +31,8 @@ export function TournamentForm({
           {[4, 6, 8, 10, 12, 14, 16, 20, 24, 32].map((t) => <option key={t} value={t}>{t} teams</option>)}
         </Select>
         <Select label="Format" value={value.pool_count} onChange={(v) => set('pool_count', Number(v))}
-          hint={perPool >= 2 ? `About ${perPool} teams per pool` : 'Too few teams for this many pools'}>
-          <option value={1}>One league (everyone plays everyone)</option>
+          hint={value.pool_count === 1 ? 'Everyone plays everyone' : perPool >= 2 ? `About ${perPool} teams per pool` : 'Too few teams for this many pools'}>
+          <option value={1}>One league</option>
           <option value={2}>2 pools</option>
           <option value={4}>4 pools</option>
         </Select>

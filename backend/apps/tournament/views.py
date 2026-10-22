@@ -186,6 +186,7 @@ class LifecycleView(views.APIView):
             "generate_final": lifecycle.generate_final,
         }[self.action](tournament)
         return Response(
-            {"detail": f"Created {len(created)} match(es).", "match_ids": [m.id for m in created]},
+            {"detail": f"{len(created)} match{'es' if len(created) != 1 else ''} created.",
+             "match_ids": [m.id for m in created]},
             status=status.HTTP_201_CREATED,
         )

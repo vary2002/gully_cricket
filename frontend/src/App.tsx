@@ -61,6 +61,7 @@ export default function App() {
     <>
       <Toaster
         position="top-center"
+        containerStyle={{ top: 72 }}
         toastOptions={{
           duration: 3500,
           style: { fontSize: "14px", borderRadius: "12px", fontWeight: 500, background: "#141622", color: "#EBEEF5" },

@@ -31,6 +31,8 @@ export default function LiveScoring() {
   const [extra, setExtra] = useState<ExtraType | null>(null)
   const [showWicket, setShowWicket] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
+  // At the innings break, wait for the scorer to tap "Start the chase" before asking for openers.
+  const [chaseStarted, setChaseStarted] = useState(false)
 
   const load = useCallback(async () => {
     if (!id) return
@@ -134,10 +136,11 @@ export default function LiveScoring() {
     const { inn } = derived
     const live = ['TOSS', 'IN_PROGRESS', 'INNINGS_BREAK'].includes(state.match.status) && !inn.is_completed
     if (!live || !state.can_score) return
+    if (state.match.status === 'INNINGS_BREAK' && !chaseStarted) return
     if (!inn.striker) setPicker('striker')
     else if (!inn.non_striker) setPicker('non_striker')
     else if (!inn.bowler) setPicker('bowler')
-  }, [state, derived, picker, showWicket, extra])
+  }, [state, derived, picker, showWicket, extra, chaseStarted])
 
   if (loading) return <PageLoader />
   if (!state || !derived) {
@@ -326,8 +329,31 @@ export default function LiveScoring() {
         </p>
       )}
 
+      {status === 'INNINGS_BREAK' && (() => {
+        const first = state.innings.find((b) => b.innings.innings_number === 1)?.innings
+        const firstTeam = state.teams.find((t) => t.id === first?.batting_team)?.name
+        return (
+          <section className="mx-4 mt-4 rounded-3xl border border-neon-amber/30 bg-neon-amber/[.07] p-5 text-center space-y-3">
+            <p className="text-xs uppercase tracking-wider text-neon-amber">Innings break</p>
+            {first && (
+              <p className="text-lg">
+                {firstTeam} made <strong className="tabular-nums">{first.total_runs}/{first.total_wickets}</strong>{' '}
+                <span className="text-ink-400">({first.total_overs} ov)</span>
+              </p>
+            )}
+            <p className="text-2xl font-display font-bold">
+              {batting?.name} need {state.target} to win
+            </p>
+            <p className="text-sm text-ink-300">from {state.overs * 6} balls</p>
+            <Button size="lg" className="w-full" onClick={() => { setChaseStarted(true); if (!inn.striker) setPicker('striker') }}>
+              Start the chase — pick openers & bowler
+            </Button>
+          </section>
+        )
+      })()}
+
       {/* Score */}
-      <section className="px-4 pt-4 pb-3 text-center">
+      <section className={`px-4 pt-4 pb-3 text-center ${status === 'INNINGS_BREAK' ? 'hidden' : ''}`}>
         <p className="text-5xl font-display font-bold tabular-nums">{inn.total_runs}/{inn.total_wickets}</p>
         <p className="text-ink-400 mt-1 tabular-nums">{inn.total_overs} / {state.overs} overs</p>
         <p className="text-sm mt-1 text-neon-amber">{statusLine}</p>

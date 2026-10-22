@@ -11,6 +11,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.tokens import default_token_generator
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.mail import send_mail
 from django.utils.encoding import force_bytes, force_str
@@ -25,7 +26,7 @@ from rest_framework.views import APIView
 from rest_framework.exceptions import ValidationError
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.tokens import RefreshToken, UntypedToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
 from .serializers import PasswordResetConfirmSerializer, RegisterSerializer, UserSerializer
@@ -128,6 +129,33 @@ class RegisterView(AuthThrottleMixin, generics.CreateAPIView):
         return _session_response(user, status.HTTP_201_CREATED)
 
 
+def _rotation_key(jti):
+    return f"auth:rotated:{jti}"
+
+
+def _recent_replacement(raw):
+    """If `raw` was rotated moments ago, the still-valid token that replaced it.
+
+    The new cookie can be lost on a flaky connection (or when the page is left
+    mid-request). Without this, the next attempt would present the old, now
+    blacklisted token and the user would be logged out.
+    """
+    try:
+        jti = UntypedToken(raw)["jti"]  # signature and expiry are still checked
+    except TokenError:
+        return None
+    for _ in range(3):  # follow a short chain of quick successive rotations
+        replacement = cache.get(_rotation_key(jti))
+        if not replacement:
+            return None
+        try:
+            RefreshToken(replacement)  # raises if it was blacklisted too (e.g. logged out)
+            return replacement
+        except TokenError:
+            jti = UntypedToken(replacement)["jti"]
+    return None
+
+
 class RefreshView(APIView):
     """Swap the refresh cookie for a new access token (and a rotated cookie)."""
 
@@ -135,15 +163,23 @@ class RefreshView(APIView):
     authentication_classes = []
 
     def post(self, request):
-        serializer = TokenRefreshSerializer(data={"refresh": _refresh_from(request)})
+        raw = _refresh_from(request)
+        serializer = TokenRefreshSerializer(data={"refresh": raw})
         try:
             serializer.is_valid(raise_exception=True)
         except (InvalidToken, TokenError, ValidationError):
+            replacement = _recent_replacement(raw) if raw else None
+            if replacement:
+                response = Response({"access": str(RefreshToken(replacement).access_token)})
+                return _set_refresh_cookie(response, replacement)
             return _clear_refresh_cookie(Response({"error": "Session expired. Please log in again."},
                                                   status=status.HTTP_401_UNAUTHORIZED))
         response = Response({"access": serializer.validated_data["access"]})
-        if "refresh" in serializer.validated_data:
-            _set_refresh_cookie(response, serializer.validated_data["refresh"])
+        new_refresh = serializer.validated_data.get("refresh")
+        if new_refresh:
+            cache.set(_rotation_key(UntypedToken(raw)["jti"]), new_refresh,
+                      settings.AUTH_REFRESH_REUSE_GRACE_SECONDS)
+            _set_refresh_cookie(response, new_refresh)
         return response
 
 

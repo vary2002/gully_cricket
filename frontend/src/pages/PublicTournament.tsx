@@ -83,7 +83,7 @@ export default function PublicTournament() {
       <div className="space-y-3">
         <h2 className="font-display font-semibold text-lg">{title}</h2>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {list.map((m) => <MatchListItem key={m.id} match={m} to={`/m/${m.id}`} poolName={m.pool ? poolName[m.pool] : undefined} />)}
+          {list.map((m) => <MatchListItem key={m.id} match={m} to={`/m/${m.id}`} poolName={tournament.pool_count === 1 ? "League" : m.pool ? poolName[m.pool] : undefined} />)}
         </div>
       </div>
     );

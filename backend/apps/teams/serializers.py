@@ -108,5 +108,6 @@ class PublicTeamRegistrationSerializer(serializers.Serializer):
         if tournament.teams.count() >= tournament.total_teams:
             raise serializers.ValidationError("This tournament is already full.")
         team = Team.objects.create(name=validated_data["team_name"], tournament=tournament)
-        Player.objects.bulk_create(Player(name=n, team=team) for n in validated_data["player_names"])
+        for name in validated_data["player_names"]:  # one by one so the entry order is kept
+            Player.objects.create(name=name, team=team)
         return team
