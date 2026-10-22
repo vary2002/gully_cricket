@@ -82,6 +82,8 @@ export interface Innings {
   innings_number: number;
   /** 0 for a normal innings, 1, 2, … for the innings of a super over. */
   super_over: number;
+  /** Legal balls allowed after rain shortened the innings (null = the match's overs). */
+  max_balls: number | null;
   batting_team: string;
   bowling_team: string;
   total_runs: number;
@@ -153,6 +155,7 @@ export interface InningsBundle {
   innings: Innings;
   balls: Ball[];
   overs: number;
+  balls_allowed: number;
   /** Runs needed to win, for the second innings of a pair once the first is over. */
   target: number | null;
   max_wickets: number;
@@ -167,9 +170,36 @@ export interface LiveState {
   innings: InningsBundle[];
   active_innings: number | null;
   overs: number;
+  balls_allowed: number;
   target: number | null;
+  /** Rain rule state; null unless a stoppage shortened an innings. */
+  dls: DlsState | null;
   can_score: boolean;
   is_owner: boolean;
+}
+
+export interface DlsState {
+  r1: number;
+  r2: number;
+  /** Team 2's DLS target, once Team 1's innings is over. */
+  target: number | null;
+  /** Team 2's par score if play stopped now (during the chase). */
+  par_now: number | null;
+  team2_balls: number;
+  called_off: boolean;
+  minimum_overs_for_result: number;
+}
+
+export interface DlsState {
+  r1: number;
+  r2: number;
+  /** Team 2's DLS target, once Team 1's innings is over. */
+  target: number | null;
+  /** Team 2's par score if play stopped now (during the chase). */
+  par_now: number | null;
+  team2_balls: number;
+  called_off: boolean;
+  minimum_overs_for_result: number;
 }
 
 export interface BallEvents {

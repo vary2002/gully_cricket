@@ -14,7 +14,8 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import APIException, ValidationError
 
-from apps.matches.models import Innings, Match
+from apps.matches import dls
+from apps.matches.models import Innings, Interruption, Match
 from apps.matches.rules import balls_to_overs, match_overs, max_wickets
 
 from .models import Ball
@@ -189,8 +190,18 @@ def refresh_innings(innings, balls=None):
     return balls
 
 
+def innings_balls_allowed(innings):
+    """Legal balls this innings may last (6 in a super over; less after rain)."""
+    if innings.super_over:
+        return 6
+    if innings.max_balls is not None:
+        return innings.max_balls
+    return match_overs(innings.match) * 6
+
+
 def innings_overs(innings):
-    return 1 if innings.super_over else match_overs(innings.match)
+    balls = innings_balls_allowed(innings)
+    return balls // 6 if balls % 6 == 0 else round(balls / 6, 3)
 
 
 def innings_max_wickets(innings):
@@ -199,7 +210,7 @@ def innings_max_wickets(innings):
 
 
 def _innings_done(innings, balls, chase_target=None):
-    if legal_count(balls) >= innings_overs(innings) * 6:
+    if legal_count(balls) >= innings_balls_allowed(innings):
         return True
     if innings.total_wickets >= innings_max_wickets(innings):
         return True
@@ -214,11 +225,62 @@ def _mark_done(innings, done):
         innings.save(update_fields=["is_completed", "striker", "non_striker", "bowler"])
 
 
+def match_dls(match, inn1, inn2):
+    """DLS state of the match, or None if no stoppage has shortened either innings.
+
+    Returns r1, r2 (resources %), target (once Team 1 are done), par_now (Team 2's par
+    if play stopped this ball), team2_balls (allowance) and whether play was called off.
+    """
+    stoppages1 = list(inn1.interruptions.all())
+    stoppages2 = list(inn2.interruptions.all())
+    if not stoppages1 and not stoppages2:
+        return None
+    start = match_overs(match) * 6
+    w1, w2 = innings_max_wickets(inn1), innings_max_wickets(inn2)
+    r1 = dls.innings_resources(start, stoppages1, w1)
+    r2 = dls.innings_resources(start, stoppages2, w2)
+    state = {
+        "r1": round(r1, 2), "r2": round(r2, 2), "target": None, "par_now": None,
+        "team2_balls": innings_balls_allowed(inn2),
+        "called_off": any(st.called_off for st in stoppages2),
+        "minimum_overs_for_result": dls.minimum_overs_for_result(match_overs(match)),
+    }
+    if inn1.is_completed:
+        state["target"] = dls.revised_target(inn1.total_runs, r1, r2)
+        if not inn2.is_completed:
+            left = innings_balls_allowed(inn2) - legal_count(innings_balls(inn2))
+            r2_now = r2 - dls.resource(left, inn2.total_wickets, w2)
+            state["par_now"] = dls.par_score(inn1.total_runs, r1, r2_now)
+    return state
+
+
+def _dls_result(inn1, inn2, balls2, state):
+    """(winner_id, summary) under DLS, or (None, None) on a tie (rule 7)."""
+    target, runs = state["target"], inn2.total_runs
+    par = target - 1
+    t1, t2 = inn1.batting_team, inn2.batting_team
+    plural = lambda n, word: f"{n} {word}{'s' if n != 1 else ''}"  # noqa: E731
+    if state["called_off"]:
+        if runs > par:
+            return t2.id, f"{t2.name} won by {plural(runs - par, 'run')} (DLS method)"
+        if runs == par:
+            return None, None
+        return t1.id, f"{t1.name} won by {plural(par - runs, 'run')} (DLS method)"
+    if runs >= target:
+        wkts_left = innings_max_wickets(inn2) - inn2.total_wickets
+        balls_left = state["team2_balls"] - legal_count(balls2)
+        tail = f", {plural(balls_left, 'ball')} left" if balls_left > 0 else ""
+        return t2.id, f"{t2.name} won by {plural(wkts_left, 'wicket')} (DLS method{tail})"
+    if runs == par:
+        return None, None
+    return t1.id, f"{t1.name} won by {plural(par - runs, 'run')} (DLS method)"
+
+
 def _main_result(inn1, inn2, balls2, overs):
     """(winner_id, summary) for the main innings, or (None, None) on a tie."""
     if inn2.total_runs > inn1.total_runs:
         wkts_left = innings_max_wickets(inn2) - inn2.total_wickets
-        balls_left = overs * 6 - legal_count(balls2)
+        balls_left = innings_balls_allowed(inn2) - legal_count(balls2)
         tail = f" ({balls_left} ball{'s' if balls_left != 1 else ''} left)" if balls_left > 0 else ""
         return inn2.batting_team_id, (
             f"{inn2.batting_team.name} won by {wkts_left} wicket{'s' if wkts_left != 1 else ''}{tail}"
@@ -297,18 +359,22 @@ def sync_match(match):
     balls1 = refresh_innings(inn1)
     balls2 = refresh_innings(inn2)
     done1 = _innings_done(inn1, balls1)
-    done2 = done1 and bool(balls2) and _innings_done(inn2, balls2, chase_target=inn1.total_runs + 1)
     _mark_done(inn1, done1)
+    rain = match_dls(match, inn1, inn2)
+    target = rain["target"] if rain and rain["target"] else inn1.total_runs + 1
+    called_off = bool(rain and rain["called_off"])
+    done2 = done1 and (bool(balls2) or called_off) and _innings_done(inn2, balls2, chase_target=target)
     _mark_done(inn2, done2)
 
     old = (match.status, match.winner_id, match.result_summary)
     if done2:
-        winner, summary = _main_result(inn1, inn2, balls2, overs)
+        winner, summary = _dls_result(inn1, inn2, balls2, rain) if rain else _main_result(inn1, inn2, balls2, overs)
         if winner:
             match.status, match.winner_id, match.result_summary = Match.Status.COMPLETED, winner, summary
             _drop_super_overs(match)
         elif match.stage == Match.Stage.POOL:
-            match.status, match.winner_id, match.result_summary = Match.Status.COMPLETED, None, "Match tied"
+            tied = "Match tied (DLS method)" if rain else "Match tied"
+            match.status, match.winner_id, match.result_summary = Match.Status.COMPLETED, None, tied
             _drop_super_overs(match)
         else:
             match.status, match.winner_id, match.result_summary = _sync_super_overs(match, all_innings)
@@ -438,6 +504,31 @@ def record_ball(match, data):
     return ball, events
 
 
+def _recompute_allowance(innings):
+    """An innings' length is whatever its latest remaining stoppage left it with."""
+    last = innings.interruptions.order_by("created_at").last()
+    innings.max_balls = last.balls_after if last else None
+    innings.save(update_fields=["max_balls"])
+
+
+def _drop_stoppages_after(match, innings, legal_balls):
+    """Forget stoppages that happened after the point we're going back to."""
+    innings.interruptions.filter(balls_bowled__gt=legal_balls).delete()
+    for later in match.innings.filter(innings_number__gt=innings.innings_number, super_over=0):
+        later.interruptions.filter(balls_bowled__gt=0).delete()
+    for inn in match.innings.filter(super_over=0):
+        _recompute_allowance(inn)
+
+
+def _last_stoppage(match):
+    """The most recent stoppage, ignoring second-innings records made by a first-innings one."""
+    return (
+        Interruption.objects.filter(innings__match=match, innings__super_over=0, linked_to__isnull=True)
+        .order_by("-created_at")
+        .first()
+    )
+
+
 def _guard_editable(match):
     if match.status in (Match.Status.FORFEITED, Match.Status.ABANDONED):
         raise ValidationError("This match was decided without play, so there is nothing to undo.")
@@ -463,6 +554,20 @@ def undo_last_ball(match):
         .order_by("-innings__innings_number", "-sequence")
         .first()
     )
+    # Undo reverses whatever happened last: a ball, or a rain stoppage / "no more play".
+    stoppage = _last_stoppage(match)
+    if stoppage and (last is None or stoppage.created_at >= last.timestamp):
+        stopped = stoppage.innings
+        stoppage.delete()  # also removes the linked second-innings record
+        for inn in match.innings.filter(super_over=0):
+            _recompute_allowance(inn)
+        if stoppage.called_off:
+            stopped.is_completed = False
+            stopped.save(update_fields=["is_completed"])
+        sync_match(match)
+        touch(match)
+        return {"reverted_stoppage": "called_off" if stoppage.called_off else "overs_reduced"}
+
     if last is None:
         raise ValidationError("There are no balls to undo.")
 
@@ -476,6 +581,8 @@ def undo_last_ball(match):
     undone = {"id": str(last.id), "over_number": last.over_number, "ball_number": last.ball_number,
               "total_runs": last.total_runs, "is_wicket": last.is_wicket}
     last.delete()
+    if not innings.super_over:
+        _drop_stoppages_after(match, innings, legal_count(innings_balls(innings)))
     sync_match(match)
     touch(match)
     return undone
@@ -499,9 +606,95 @@ def rewind_to(match, ball_id):
     innings.is_completed = False
     innings.striker_id, innings.non_striker_id, innings.bowler_id = crease_after(target)
     innings.save(update_fields=["is_completed", "striker", "non_striker", "bowler"])
+    if not innings.super_over:
+        _drop_stoppages_after(match, innings, legal_count(innings_balls(innings)))
     sync_match(match)
     touch(match)
     return removed
+
+
+# ─── Rain / delays (DLS) ─────────────────────────────────────────────────────
+
+def _main_innings_in_play(match):
+    if match.status not in LIVE_STATUSES:
+        raise ValidationError("This match is not in progress.")
+    innings = active_innings(match)
+    if innings is None or innings.super_over:
+        raise ValidationError("Overs can't be changed during a super over.")
+    return Innings.objects.select_related("batting_team", "match__tournament").get(pk=innings.pk)
+
+
+@transaction.atomic
+def reduce_overs(match, overs, second_innings_overs=None):
+    """Shorten the innings in play (and, during the first innings, the second) after a stoppage."""
+    match = _lock(match)
+    innings = _main_innings_in_play(match)
+    balls = innings_balls(innings)
+    bowled = legal_count(balls)
+    try:
+        new_balls = int(overs) * 6
+    except (TypeError, ValueError):
+        raise ValidationError("Enter the number of overs.")
+    allowed = innings_balls_allowed(innings)
+
+    if innings.innings_number == 1 and bowled == 0 and not innings.interruptions.exists():
+        # Nothing bowled yet: simply a shorter match for both sides, no DLS needed.
+        if not 1 <= int(overs) < match_overs(match):
+            raise ValidationError(f"Choose fewer than {match_overs(match)} overs.")
+        match.overs = int(overs)
+        match.save(update_fields=["overs"])
+        touch(match)
+        return None
+
+    if new_balls >= allowed:
+        raise ValidationError(f"Choose fewer than {balls_to_overs(allowed)} overs — this is for shortening an innings.")
+    if new_balls < bowled:
+        raise ValidationError(f"{balls_to_overs(bowled)} overs have already been bowled.")
+
+    stoppage = Interruption.objects.create(innings=innings, balls_bowled=bowled, wickets_lost=innings.total_wickets,
+                                           balls_before=allowed, balls_after=new_balls)
+    innings.max_balls = new_balls
+    innings.save(update_fields=["max_balls"])
+
+    if innings.innings_number == 1:
+        second = match.innings.get(innings_number=2, super_over=0)
+        second_balls = int(second_innings_overs if second_innings_overs not in (None, "") else overs) * 6
+        second_allowed = innings_balls_allowed(second)
+        if not 6 <= second_balls <= second_allowed:
+            raise ValidationError(f"The second innings can have 1 to {balls_to_overs(second_allowed)} overs.")
+        if second_balls != second_allowed:
+            # Team 2's shorter allocation counts as resources lost before their innings starts.
+            Interruption.objects.create(innings=second, balls_bowled=0, wickets_lost=0, linked_to=stoppage,
+                                        balls_before=second_allowed, balls_after=second_balls)
+            second.max_balls = second_balls
+            second.save(update_fields=["max_balls"])
+
+    sync_match(match)
+    touch(match)
+    return new_balls
+
+
+@transaction.atomic
+def call_off_with_dls(match):
+    """No more play possible during the chase: decide by the DLS par score if enough overs were bowled.
+
+    Returns True if a result was produced, False if there weren't enough overs.
+    """
+    match = _lock(match)
+    innings = _main_innings_in_play(match)
+    if innings.innings_number != 2:
+        return False
+    bowled = legal_count(innings_balls(innings))
+    if bowled < dls.minimum_overs_for_result(match_overs(match)) * 6:
+        return False
+    Interruption.objects.create(innings=innings, balls_bowled=bowled, wickets_lost=innings.total_wickets,
+                                balls_before=innings_balls_allowed(innings), balls_after=bowled, called_off=True)
+    innings.max_balls = bowled
+    innings.striker = innings.non_striker = innings.bowler = None
+    innings.save(update_fields=["max_balls", "striker", "non_striker", "bowler"])
+    sync_match(match)
+    touch(match)
+    return True
 
 
 @transaction.atomic

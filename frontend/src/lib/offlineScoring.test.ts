@@ -10,13 +10,13 @@ function liveState(overs = 1): LiveState {
     teams: [],
     innings: [{
       innings: {
-        id: "inn1", match: "m", innings_number: 1, super_over: 0, batting_team: "A", bowling_team: "B",
+        id: "inn1", match: "m", innings_number: 1, super_over: 0, max_balls: null, batting_team: "A", bowling_team: "B",
         total_runs: 0, total_wickets: 0, total_overs: "0.0", extras: 0, is_completed: false,
         striker: "s", non_striker: "ns", bowler: "b",
       },
-      balls: [], overs, target: null, max_wickets: 2, free_hit_next: false,
+      balls: [], overs, balls_allowed: overs * 6, target: null, max_wickets: 2, free_hit_next: false,
     }],
-    active_innings: 1, overs, target: null, can_score: true, is_owner: true,
+    active_innings: 1, overs, balls_allowed: overs * 6, target: null, dls: null, can_score: true, is_owner: true,
   };
 }
 
@@ -76,5 +76,15 @@ describe("applyAction (offline preview)", () => {
     expect(sameDelivery(local, { runs: 4 })).toBe(true);
     expect(sameDelivery(local, { runs: 6 })).toBe(false);
     expect(sameDelivery(undefined, { runs: 4 })).toBe(false);
+  });
+});
+
+describe("applyAction with a rain-shortened innings", () => {
+  it("ends the innings at the reduced number of balls", () => {
+    const start = liveState(6);
+    start.balls_allowed = 12; // cut to 2 overs
+    start.innings[0].balls_allowed = 12;
+    const next = play(start, ...Array.from({ length: 12 }, () => ball({ runs: 1 })));
+    expect(inn(next)).toMatchObject({ total_overs: "2.0", is_completed: true });
   });
 });

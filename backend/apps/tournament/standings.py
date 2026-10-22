@@ -1,7 +1,8 @@
 """Pool standings (points table + net run rate)."""
 
 from apps.matches.models import Match
-from apps.matches.rules import match_overs, max_wickets, overs_to_balls
+from apps.matches.rules import max_wickets, overs_to_balls
+from apps.scoring.engine import innings_balls_allowed, match_dls
 
 POINTS_WIN = 2
 POINTS_TIE = 1
@@ -20,8 +21,9 @@ def _empty_row(team):
 def _innings_balls_for_nrr(innings, match, tournament):
     """Balls to use for NRR: an all-out side is charged its full quota of overs."""
     if innings.total_wickets >= max_wickets(innings.batting_team, tournament):
-        return match_overs(match) * 6
+        return innings_balls_allowed(innings)
     return overs_to_balls(innings.total_overs)
+
 
 
 def compute_pool_standings(pool, tournament):
@@ -35,7 +37,7 @@ def compute_pool_standings(pool, tournament):
             status__in=[Match.Status.COMPLETED, Match.Status.FORFEITED, Match.Status.ABANDONED],
         )
         .select_related("tournament")
-        .prefetch_related("innings__batting_team__players")
+        .prefetch_related("innings__batting_team__players", "innings__interruptions")
     )
 
     for m in matches:
@@ -61,17 +63,23 @@ def compute_pool_standings(pool, tournament):
                 stats[loser]["L"] += 1
             continue
 
-        innings = {i.innings_number: i for i in m.innings.all()}
+        innings = {i.innings_number: i for i in m.innings.all() if not i.super_over}
         inn1, inn2 = innings.get(1), innings.get(2)
         if not inn1 or not inn2:
             continue
 
+        rain = match_dls(m, inn1, inn2)
         for inn in (inn1, inn2):
-            balls = _innings_balls_for_nrr(inn, m, tournament)
+            runs, balls = inn.total_runs, _innings_balls_for_nrr(inn, m, tournament)
+            if rain and rain["target"]:
+                if inn is inn1:
+                    runs, balls = rain["target"] - 1, rain["team2_balls"]
+                elif inn.total_wickets >= max_wickets(inn.batting_team, tournament):
+                    balls = rain["team2_balls"]
             bat, bowl = str(inn.batting_team_id), str(inn.bowling_team_id)
-            stats[bat]["runs_scored"] += inn.total_runs
+            stats[bat]["runs_scored"] += runs
             stats[bat]["balls_faced"] += balls
-            stats[bowl]["runs_conceded"] += inn.total_runs
+            stats[bowl]["runs_conceded"] += runs
             stats[bowl]["balls_bowled"] += balls
 
         if winner:

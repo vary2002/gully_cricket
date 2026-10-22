@@ -163,6 +163,11 @@ EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
 EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=True, cast=bool)
 DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="Gully Cricket <no-reply@localhost>")
 
+# DLS (rain rule): average score in an uninterrupted 50-over innings at this level. The
+# regulations recommend 245 for international/first-class cricket and 200 below that.
+# Only used when the side batting second ends up with more resources than the side batting first.
+DLS_G50 = config("DLS_G50", default=200, cast=int)
+
 # Organizers must confirm their email before creating tournaments or being added as scorers.
 REQUIRE_EMAIL_VERIFICATION = config("REQUIRE_EMAIL_VERIFICATION", default=True, cast=bool)
 

@@ -148,19 +148,47 @@ class ForfeitView(views.APIView):
         return _response(match)
 
 
+class ReduceOversView(views.APIView):
+    """Rain or a delay: {overs, second_innings_overs?}. Targets are revised with DLS."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        from apps.scoring.engine import reduce_overs
+
+        match = get_scorable_match(request.user, pk)
+        reduce_overs(match, request.data.get("overs"), request.data.get("second_innings_overs"))
+        return _response(match)
+
+
 class AbandonView(views.APIView):
-    """No result (rain, bad light…). Pool matches only — each side gets a point."""
+    """No more play possible.
+
+    During the chase, once Team 2 have faced the minimum overs, the result comes from the
+    DLS par score. Otherwise it's no result (pool matches: a point each).
+    """
 
     permission_classes = [IsAuthenticated]
 
     @transaction.atomic
     def post(self, request, pk):
-        match = _owned_match(request.user, pk)
+        from apps.matches import dls
+        from apps.matches.rules import match_overs
+        from apps.scoring.engine import LIVE_STATUSES, call_off_with_dls
+
+        match = get_scorable_match(request.user, pk)
         if match.status in FINISHED:
             raise ValidationError("This match already has a result.")
+        if match.status in LIVE_STATUSES and call_off_with_dls(match):
+            return _response(match)
+        if not match.tournament.is_owner(request.user):
+            raise PermissionDenied("Only the tournament organizer can call this a no result.")
         if match.stage != Match.Stage.POOL:
+            minimum = dls.minimum_overs_for_result(match_overs(match))
             raise ValidationError(
-                "Knockout matches need a winner. Reduce the overs, play a super over, or record a forfeit."
+                f"Not enough play for a result: the side batting second needs to face {minimum} "
+                f"over{'s' if minimum != 1 else ''}. A knockout needs a winner — replay it, play a super over, "
+                "or record a forfeit."
             )
         match.status, match.winner = Match.Status.ABANDONED, None
         match.result_summary = "No result — match abandoned"

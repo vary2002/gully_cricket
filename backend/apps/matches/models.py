@@ -95,6 +95,8 @@ class Innings(models.Model):
     innings_number = models.PositiveIntegerField()  # 1, 2, then 3, 4, ... for super overs
     # 0 = a normal innings; 1, 2, ... = which super over this innings belongs to.
     super_over = models.PositiveSmallIntegerField(default=0)
+    # Legal balls this innings may last, once rain/delay has changed it (null = the match's overs).
+    max_balls = models.PositiveIntegerField(null=True, blank=True)
     batting_team = models.ForeignKey(
         "teams.Team", on_delete=models.CASCADE, related_name="batting_innings"
     )
@@ -145,3 +147,32 @@ class SuperOver(models.Model):
 
     def __str__(self):
         return f"Super Over {self.round} – Match {self.match.match_number}"
+
+
+class Interruption(models.Model):
+    """A stoppage (rain, bad light, late start) that changed an innings' length.
+
+    Recorded at the moment play stopped so the resources lost can be worked out
+    with the DLS method: balls bowled and wickets down then, and the innings
+    allowance in balls before and after.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    innings = models.ForeignKey(Innings, on_delete=models.CASCADE, related_name="interruptions")
+    balls_bowled = models.PositiveIntegerField()
+    wickets_lost = models.PositiveIntegerField()
+    balls_before = models.PositiveIntegerField()
+    balls_after = models.PositiveIntegerField()
+    # True when play was abandoned for good (the result then comes from the par score).
+    called_off = models.BooleanField(default=False)
+    # A first-innings stoppage that also shortened the second innings creates a linked
+    # record on the second innings; undoing the first removes both.
+    linked_to = models.ForeignKey("self", on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "interruptions"
+        ordering = ["created_at"]
+
+    def __str__(self):
+        return f"{self.innings}: {self.balls_before} → {self.balls_after} balls at {self.balls_bowled}"

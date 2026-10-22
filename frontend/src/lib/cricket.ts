@@ -93,10 +93,10 @@ export function runRate(runs: number, balls: number) {
 }
 
 /** Chase summary: "Need 23 from 14 balls" (null when not chasing). */
-export function chaseInfo(inn: Innings | undefined, target: number | null, overs: number) {
+export function chaseInfo(inn: Innings | undefined, target: number | null, ballsAllowed: number) {
   if (!inn || !target || inn.is_completed) return null;
   const need = Math.max(0, target - inn.total_runs);
-  const ballsLeft = Math.max(0, overs * 6 - oversToBalls(inn.total_overs));
+  const ballsLeft = Math.max(0, ballsAllowed - oversToBalls(inn.total_overs));
   return { need, ballsLeft, rrr: ballsLeft ? ((need * 6) / ballsLeft).toFixed(2) : "—" };
 }
 

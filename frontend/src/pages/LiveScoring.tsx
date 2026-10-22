@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
-import { ArrowLeft, ArrowLeftRight, CloudOff, History, Radio, Undo2, Wifi, WifiOff } from 'lucide-react'
+import { ArrowLeft, ArrowLeftRight, CloudOff, CloudRain, History, Radio, Undo2, Wifi, WifiOff } from 'lucide-react'
 import api, { apiError } from '../services/api'
 import type { Ball, BallEvents, ExtraType, LiveState, Player, WicketType } from '../types'
 import { type BallInput, type QueuedAction, applyAction, isNetworkError, loadQueue, sameDelivery, saveQueue } from '../lib/offlineScoring'
@@ -33,6 +33,7 @@ export default function LiveScoring() {
   const [showHistory, setShowHistory] = useState(false)
   // At the innings break, wait for the scorer to tap "Start the chase" before asking for openers.
   const [chaseStarted, setChaseStarted] = useState(false)
+  const [showRain, setShowRain] = useState(false)
 
   const load = useCallback(async () => {
     if (!id) return
@@ -214,7 +215,7 @@ export default function LiveScoring() {
   if (['COMPLETED', 'FORFEITED', 'ABANDONED'].includes(status)) {
     const tiedKO = status === 'COMPLETED' && !match.winner && match.stage !== 'POOL'
     return <Shell id={id!} title="Match finished">
-      <div className="p-6 text-center space-y-5">
+      <div className="px-6 pt-20 pb-6 text-center space-y-5">
         <p className="text-2xl font-display font-bold">{match.result_summary || 'Finished'}</p>
         {state.innings.filter((b) => b.balls.length > 0).map((b) => (
           <p key={b.innings.id} className="text-ink-300">
@@ -230,7 +231,7 @@ export default function LiveScoring() {
             {tiedKO ? 'Or enter the super-over result on the match page' : 'Match page & player of the match'}
           </Link>
           {status === 'COMPLETED' && (
-            <Button variant="secondary" loading={sending} onClick={() => undo()}><Undo2 className="w-4 h-4" /> Undo last ball</Button>
+            <Button variant="secondary" loading={sending} onClick={() => undo()}><Undo2 className="w-4 h-4" /> Undo</Button>
           )}
           <Link to={`/tournaments/${match.tournament}`} className="text-ink-400 underline">Back to tournament</Link>
         </div>
@@ -244,7 +245,7 @@ export default function LiveScoring() {
   const nonStriker = batters.find((b) => b.id === inn.non_striker)
   const bowlerRow = bowlers.find((b) => b.id === inn.bowler)
   const name = (pid: string | null) => [...(batting?.players ?? []), ...(bowling?.players ?? [])].find((p) => p.id === pid)?.name
-  const chase = chaseInfo(inn, state.target, state.overs)
+  const chase = chaseInfo(inn, state.target, state.balls_allowed)
   const balls = oversToBalls(inn.total_overs)
 
   async function send(input: BallInput) {
@@ -257,7 +258,7 @@ export default function LiveScoring() {
       })
       setServerState(res.data.state)
       const ev = res.data.events
-      if (ev.match_complete) toast.success('Match finished!')
+      if (ev.match_complete) { toast.dismiss(); toast.success('Match finished!') }
       else if (ev.innings_complete) toast.success('Innings over. Pick the openers for the chase.')
       else if (ev.over_complete) toast('Over complete — choose the next bowler', { icon: '🔁' })
     } catch (err: any) {
@@ -312,11 +313,31 @@ export default function LiveScoring() {
     }
   }
 
+  const dlsTag = state.dls?.target && !inn.super_over ? ' (DLS)' : ''
   const statusLine = chase
-    ? `Need ${chase.need} from ${chase.ballsLeft} ball${chase.ballsLeft === 1 ? '' : 's'} · RRR ${chase.rrr}`
+    ? `Need ${chase.need}${dlsTag} from ${chase.ballsLeft} ball${chase.ballsLeft === 1 ? '' : 's'} · RRR ${chase.rrr}`
     : status === 'INNINGS_BREAK' && state.target
-      ? `Innings break · target ${state.target}`
+      ? `Innings break · target ${state.target}${dlsTag}`
       : `CRR ${runRate(inn.total_runs, balls)} · ${oversText(state.overs)}`
+
+  async function rainAction(fn: () => Promise<unknown>, success: string) {
+    if (queue.length || !navigator.onLine) {
+      toast.error('Get back online first — rain changes need the server to work out the target.')
+      return
+    }
+    setSending(true)
+    try {
+      await fn()
+      await load()
+      setShowRain(false)
+      toast.dismiss()
+      toast.success(success)
+    } catch (err) {
+      toast.error(apiError(err))
+    } finally {
+      setSending(false)
+    }
+  }
 
   return (
     <Shell id={id!} title={inn.super_over ? `${inningsLabel(inn)} — ${batting?.name}` : `${batting?.name} batting`} right={
@@ -361,7 +382,7 @@ export default function LiveScoring() {
             <p className="text-2xl font-display font-bold">
               {batting?.name} need {state.target} to win
             </p>
-            <p className="text-sm text-ink-300">from {state.overs * 6} balls</p>
+            <p className="text-sm text-ink-300">from {state.balls_allowed} balls{dlsTag}</p>
             <Button size="lg" className="w-full" onClick={() => { setChaseStarted(true); if (!inn.striker) setPicker('striker') }}>
               Start the chase — pick openers & bowler
             </Button>
@@ -380,6 +401,9 @@ export default function LiveScoring() {
       <section className={`px-4 pt-4 pb-3 text-center ${status === 'INNINGS_BREAK' ? 'hidden' : ''}`}>
         <p className="text-5xl font-display font-bold tabular-nums">{inn.total_runs}/{inn.total_wickets}</p>
         <p className="text-ink-400 mt-1 tabular-nums">{inn.total_overs} of {oversText(state.overs)}</p>
+        {state.dls?.par_now != null && !inn.super_over && (
+          <p className="text-xs text-ink-400 mt-1">DLS par if play stops now: <strong className="text-white">{state.dls.par_now}</strong></p>
+        )}
         <p className="text-sm mt-1 text-neon-amber">{statusLine}</p>
         {bundle.free_hit_next && <p className="inline-block mt-2 px-3 py-1 rounded-full bg-amber-400 text-ink-950 text-sm font-bold">FREE HIT</p>}
       </section>
@@ -446,7 +470,7 @@ export default function LiveScoring() {
             </PadButton>
           ))}
         </div>
-        <div className="grid grid-cols-3 gap-2 pt-1">
+        <div className="grid grid-cols-4 gap-2 pt-1">
           <PadButton small disabled={sending || bundle.balls.length === 0 && inn.innings_number === 1} onClick={undo}>
             <Undo2 className="w-4 h-4" /> Undo
           </PadButton>
@@ -456,8 +480,30 @@ export default function LiveScoring() {
           <PadButton small onClick={() => setShowHistory(true)}>
             <History className="w-4 h-4" /> Balls
           </PadButton>
+          <PadButton small disabled={sending || inn.super_over > 0} onClick={() => setShowRain(true)}>
+            <CloudRain className="w-4 h-4" /> Rain
+          </PadButton>
         </div>
       </section>
+
+      <Modal open={showRain} onClose={() => setShowRain(false)} title="Rain or delay" size="lg">
+        {showRain && (
+          <RainSheet
+            inningsNumber={inn.innings_number}
+            bowled={derived.legal}
+            allowed={state.balls_allowed}
+            matchOvers={match.effective_overs}
+            team2={state.teams.find((t) => t.id !== inn.batting_team && inn.innings_number === 1)?.name ?? batting?.name ?? 'Team 2'}
+            minimumOvers={state.dls?.minimum_overs_for_result ?? Math.max(1, Math.ceil(match.effective_overs / 4))}
+            busy={sending}
+            onReduce={(overs, second) => rainAction(
+              () => api.post(`/matches/${id}/reduce-overs/`, { overs, second_innings_overs: second }),
+              'Overs changed — the target has been revised',
+            )}
+            onStop={() => rainAction(() => api.post(`/matches/${id}/abandon/`), 'Match decided')}
+          />
+        )}
+      </Modal>
 
       {/* Player picker */}
       <Modal open={!!picker} onClose={() => setPicker(null)} title={picker ? `Choose ${SLOT_LABEL[picker].toLowerCase()}` : ''}>
@@ -527,6 +573,71 @@ export default function LiveScoring() {
         )}
       </Modal>
     </Shell>
+  )
+}
+
+function RainSheet({ inningsNumber, bowled, allowed, matchOvers, team2, minimumOvers, busy, onReduce, onStop }: {
+  inningsNumber: number; bowled: number; allowed: number; matchOvers: number; team2: string
+  minimumOvers: number; busy: boolean
+  onReduce: (overs: number, secondInningsOvers?: number) => void; onStop: () => void
+}) {
+  const least = Math.max(1, Math.ceil(bowled / 6))
+  const most = Math.ceil(allowed / 6) - 1
+  const choices = Array.from({ length: Math.max(0, most - least + 1) }, (_, i) => most - i)
+  const [overs, setOvers] = useState(choices[0] ?? least)
+  const [second, setSecond] = useState<number | null>(null)
+  const preMatch = inningsNumber === 1 && bowled === 0
+  const secondOvers = second ?? overs
+
+  return (
+    <div className="space-y-6">
+      <section className="space-y-3">
+        <h3 className="font-semibold">Fewer overs</h3>
+        <p className="text-sm text-ink-400">
+          {preMatch
+            ? 'Nothing has been bowled yet, so this simply makes it a shorter match for both sides.'
+            : 'After a stoppage, set how many overs this innings will now last. The target is revised with the DLS method (Standard Edition).'}
+        </p>
+        {choices.length === 0 ? (
+          <p className="text-sm text-amber-200">This innings can't be shortened any further.</p>
+        ) : (
+          <>
+            <label className="block text-sm text-ink-300" htmlFor="rain-overs">
+              {preMatch ? 'Overs per side' : inningsNumber === 1 ? 'Overs for this (first) innings' : 'Overs for this innings'}
+            </label>
+            <select id="rain-overs" value={overs} onChange={(e) => setOvers(Number(e.target.value))}
+              className="w-full bg-ink-900 border border-white/10 rounded-xl px-4 py-3 text-base">
+              {choices.map((n) => <option key={n} value={n}>{oversText(n)}</option>)}
+            </select>
+            {inningsNumber === 1 && !preMatch && (
+              <>
+                <label className="block text-sm text-ink-300" htmlFor="rain-second">Overs for {team2} in the second innings</label>
+                <select id="rain-second" value={secondOvers} onChange={(e) => setSecond(Number(e.target.value))}
+                  className="w-full bg-ink-900 border border-white/10 rounded-xl px-4 py-3 text-base">
+                  {Array.from({ length: matchOvers }, (_, i) => matchOvers - i).map((n) => (
+                    <option key={n} value={n}>{oversText(n)}</option>
+                  ))}
+                </select>
+              </>
+            )}
+            <Button className="w-full" loading={busy} onClick={() => onReduce(overs, inningsNumber === 1 ? secondOvers : undefined)}>
+              {preMatch ? `Make it ${oversText(overs)} a side` : `Cut to ${oversText(overs)}`}
+            </Button>
+          </>
+        )}
+      </section>
+      <section className="space-y-3 border-t border-white/5 pt-5">
+        <h3 className="font-semibold">No more play possible</h3>
+        <p className="text-sm text-ink-400">
+          If {team2} have batted at least {oversText(minimumOvers)} in the chase, the DLS par score decides the winner.
+          Otherwise it's no result (one point each in a league match).
+        </p>
+        <Button variant="danger" className="w-full" loading={busy}
+          onClick={() => window.confirm('End the match here? Undo can put play back on if this was a mistake.') && onStop()}>
+          Stop the match
+        </Button>
+      </section>
+    </div>
   )
 }
 

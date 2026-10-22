@@ -66,6 +66,14 @@ The app is built for grounds with patchy signal:
 - If the app is closed while offline, reopening it goes back to the page the user was on.
 - The scoring console saves balls on the phone while offline and uploads them in order when the signal returns.
 
+### Rain (DLS)
+
+The scorer's **Rain** button shortens an innings after a stoppage; revised targets use the DLS Standard Edition
+resource table (`backend/apps/matches/dls_table.py`, generated from the ECB/ICC regulations). "Stop the match"
+decides a chase by the par score once the minimum overs have been bowled. Sides with fewer than eleven players have
+their wickets scaled onto the ten-wicket table — there is no official rule for that. `DLS_G50` sets the average
+50-over score used when the chasing side ends up with more resources (default 200).
+
 The service worker only runs in the production build. To try it locally: `npm run build && npm run preview`
 (port 4173, same `/api` proxy). `API_PROXY_TARGET` points the dev/preview proxy at another backend, and
 `SQLITE_PATH` points the dev backend at another database file.

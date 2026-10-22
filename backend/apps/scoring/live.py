@@ -5,7 +5,9 @@ from apps.matches.rules import match_overs
 from apps.matches.serializers import InningsSerializer, MatchSerializer
 from apps.teams.serializers import TeamSerializer
 
-from .engine import innings_balls, innings_max_wickets, innings_overs, next_ball_is_free_hit
+from .engine import (
+    innings_balls, innings_balls_allowed, innings_max_wickets, innings_overs, match_dls, next_ball_is_free_hit,
+)
 from .serializers import BallSerializer
 
 
@@ -23,7 +25,13 @@ def build_live_state(match, user=None):
     innings_payload = []
     active = None
     first_of_pair = {}  # super_over round -> first innings of that pair
-    for inn in match.innings.select_related("batting_team", "bowling_team", "match__tournament").order_by("innings_number"):
+    all_innings = list(
+        match.innings.select_related("batting_team", "bowling_team", "match__tournament")
+        .prefetch_related("interruptions").order_by("innings_number")
+    )
+    main = {i.innings_number: i for i in all_innings if not i.super_over}
+    rain = match_dls(match, main[1], main[2]) if 1 in main and 2 in main else None
+    for inn in all_innings:
         balls = innings_balls(inn)
         if active is None and not inn.is_completed:
             active = inn
@@ -34,9 +42,13 @@ def build_live_state(match, user=None):
             "innings": InningsSerializer(inn).data,
             "balls": BallSerializer(balls, many=True).data,
             "overs": innings_overs(inn),
+            "balls_allowed": innings_balls_allowed(inn),
             "max_wickets": innings_max_wickets(inn),
             # Runs needed to win, for the second innings of a pair once the first is over.
-            "target": partner.total_runs + 1 if partner is not None and partner.is_completed else None,
+            "target": (
+                rain["target"] if rain and rain["target"] and inn.innings_number == 2 and not inn.super_over
+                else partner.total_runs + 1 if partner is not None and partner.is_completed else None
+            ),
             "free_hit_next": next_ball_is_free_hit(balls),
         })
 
@@ -58,7 +70,10 @@ def build_live_state(match, user=None):
         "active_innings": active.innings_number if live and active else None,
         # Overs and target of the innings being played (1 over in a super over).
         "overs": current["overs"] if live and current else match_overs(match),
+        "balls_allowed": current["balls_allowed"] if live and current else match_overs(match) * 6,
         "target": shown["target"] if shown else None,
+        # Rain rule: null unless a stoppage shortened an innings.
+        "dls": rain,
         "can_score": bool(user and tournament.can_score(user)),
         "is_owner": bool(user and tournament.is_owner(user)),
     }

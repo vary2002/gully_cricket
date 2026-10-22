@@ -61,7 +61,7 @@ export default function PublicMatch() {
   const superOvers = played.filter((b) => b.innings.super_over);
   const active = state.innings.find((b) => b.innings.innings_number === state.active_innings);
   const inn = active?.innings;
-  const chase = chaseInfo(inn, state.target, state.overs);
+  const chase = chaseInfo(inn, state.target, state.balls_allowed);
   const legal = active ? active.balls.filter(isLegal).length : 0;
   const overIdx = Math.floor(legal / 6);
   const thisOver = active ? active.balls.filter((b) => b.over_number === overIdx) : [];
@@ -135,6 +135,7 @@ export default function PublicMatch() {
             ) : chase ? (
               <p className="text-lg font-semibold text-neon-amber">
                 {teamMap[inn!.batting_team]?.name} need {chase.need} from {chase.ballsLeft} ball{chase.ballsLeft === 1 ? "" : "s"}
+                {state.dls?.target && !inn!.super_over ? " (DLS)" : ""}
               </p>
             ) : match.status === "INNINGS_BREAK" && state.target ? (
               <p className="text-lg font-semibold">Innings break — target {state.target}</p>
@@ -146,6 +147,7 @@ export default function PublicMatch() {
             {isLive && inn && match.status === "IN_PROGRESS" && (
               <p className="text-sm text-ink-400 mt-1 tabular-nums">
                 Run rate {runRate(inn.total_runs, oversToBalls(inn.total_overs))}{chase ? ` · required ${chase.rrr}` : ""}
+                {state.dls?.par_now != null && !inn.super_over ? ` · DLS par now ${state.dls.par_now}` : ""}
                 {active?.free_hit_next && <span className="ml-2 px-2 py-0.5 rounded-full bg-amber-400 text-ink-950 font-bold">FREE HIT</span>}
               </p>
             )}

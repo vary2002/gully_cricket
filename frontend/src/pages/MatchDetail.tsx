@@ -112,6 +112,11 @@ export default function MatchDetail() {
             <span className="text-ink-600 font-bold">vs</span>
             {teamBlock(match.team2)}
           </div>
+          {state.dls && (
+            <p className="mt-4 text-center text-sm text-amber-200">
+              Rain-affected (DLS): {state.dls.target ? `target ${state.dls.target} from ${state.dls.team2_balls} balls` : 'target revised when the first innings ends'}
+            </p>
+          )}
           {match.result_summary && (
             <p className="mt-6 text-center rounded-xl bg-emerald-500/10 border border-emerald-500/20 py-3 text-emerald-300 font-semibold">{match.result_summary}</p>
           )}
@@ -241,13 +246,11 @@ export default function MatchDetail() {
                   }
                 }}>{teamMap[tid]?.name} forfeits</Button>
               ))}
-              {match.stage === 'POOL' && (
-                <Button variant="outline" className="sm:col-span-2" loading={busy} onClick={() => {
-                  if (window.confirm('Mark as no result (e.g. rain)? Each team gets 1 point.')) {
-                    act(() => api.post(`/matches/${id}/abandon/`), 'Marked as no result')
-                  }
-                }}>No result / abandoned</Button>
-              )}
+              <Button variant="outline" className="sm:col-span-2" loading={busy} onClick={() => {
+                const msg = 'Stop the match here (no more play possible)?\n\nDuring the chase, once enough overs have been bowled, '
+                  + 'the DLS par score decides the winner. Otherwise it is no result (a point each in a league match).'
+                if (window.confirm(msg)) act(() => api.post(`/matches/${id}/abandon/`), 'Match stopped')
+              }}>Stop the match (rain / bad light)</Button>
             </div>
           </section>
         )}
