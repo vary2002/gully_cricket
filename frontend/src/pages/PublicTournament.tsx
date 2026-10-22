@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { Share2, Star, Trophy, UserPlus } from "lucide-react";
 import api from "../services/api";
 import type { Match, Pool, PoolStandings, Team, Tournament, TournamentStats } from "../types";
@@ -16,6 +16,7 @@ import { useLiveUpdates } from "../lib/live";
 import { shareLink } from "../lib/share";
 
 type Tab = "matches" | "table" | "knockouts" | "stats" | "teams";
+const TABS: Tab[] = ["matches", "table", "knockouts", "stats", "teams"];
 
 export default function PublicTournament() {
   const { id } = useParams<{ id: string }>();
@@ -26,7 +27,10 @@ export default function PublicTournament() {
   const [standings, setStandings] = useState<PoolStandings[]>([]);
   const [stats, setStats] = useState<TournamentStats | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<Tab>("matches");
+  // The open tab lives in the URL (?tab=…) so a reload or resume lands on the same tab.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab: Tab = TABS.includes(searchParams.get("tab") as Tab) ? (searchParams.get("tab") as Tab) : "matches";
+  const setTab = (t: Tab) => setSearchParams({ tab: t }, { replace: true });
 
   const load = useCallback(async () => {
     if (!id) return;

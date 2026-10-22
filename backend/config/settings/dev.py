@@ -1,5 +1,7 @@
 """Development settings."""
 
+from decouple import config
+
 from .base import *  # noqa: F401,F403
 
 DEBUG = True
@@ -26,6 +28,6 @@ STORAGES = {  # noqa: F405
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",  # noqa: F405
+        "NAME": config("SQLITE_PATH", default=str(BASE_DIR / "db.sqlite3")),  # noqa: F405
     }
 }

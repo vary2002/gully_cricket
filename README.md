@@ -55,13 +55,28 @@ Copy `.env.example` to `.env` (backend) and set what you need:
   New organizers must confirm their email before creating tournaments (`REQUIRE_EMAIL_VERIFICATION=false` turns this off).
 - **HTTPS** — the login cookie is marked `Secure` in production. If you serve the Docker stack over plain http, set `AUTH_COOKIE_SECURE=false` or logins won't stick.
 
+### Poor connections
+
+The app is built for grounds with patchy signal:
+
+- A dropped connection never logs anyone out. Requests keep retrying for a minute, live scores reconnect
+  as soon as the internet is back, and the page re-syncs on its own.
+- The production build installs a service worker, so pages still open offline and show the last data seen
+  on that phone (with the time it was saved). Logging out clears that saved data.
+- If the app is closed while offline, reopening it goes back to the page the user was on.
+- The scoring console saves balls on the phone while offline and uploads them in order when the signal returns.
+
+The service worker only runs in the production build. To try it locally: `npm run build && npm run preview`
+(port 4173, same `/api` proxy). `API_PROXY_TARGET` points the dev/preview proxy at another backend, and
+`SQLITE_PATH` points the dev backend at another database file.
+
 ### Tests
 
 ```powershell
 cd backend
 python -m pytest tests        # scoring engine, standings/NRR, tournament flow, permissions, auth, WebSockets
 cd ../frontend
-npm test                     # offline-scoring rules
+npm test                     # offline-scoring rules, resume-after-disconnect
 npm run lint
 npm run build                # type-checks, then builds
 ```

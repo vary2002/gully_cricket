@@ -1,9 +1,11 @@
-import { useEffect } from "react";
-import { Routes, Route, Navigate, useLocation } from "react-router-dom";
-import { Toaster } from "react-hot-toast";
+import { useEffect, useRef } from "react";
+import { Routes, Route, Navigate, useLocation, useNavigate } from "react-router-dom";
+import toast, { Toaster } from "react-hot-toast";
 import { useAuthStore } from "./store/authStore";
 import { restoreSession } from "./services/api";
-import { PageLoader } from "./components/ui/Spinner";
+import { ConnectionBanner } from "./components/layout/ConnectionBanner";
+import { useConnection } from "./lib/connection";
+import { clearInterrupted, markInterrupted, rememberLocation, takeResumeTarget } from "./lib/resume";
 import Home from "./pages/Home";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
@@ -24,15 +26,36 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const location = useLocation();
   if (!isAuthenticated) {
-    return <Navigate to={`/login?next=${encodeURIComponent(location.pathname)}`} replace />;
+    return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />;
   }
   return <>{children}</>;
 }
 
+/** Remember the current page, and reopen it if the app was closed during a connection drop. */
+function usePageMemory() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const online = useConnection((s) => s.online);
+  const resumed = useRef(false);
+  const path = location.pathname + location.search;
+
+  useEffect(() => {
+    if (resumed.current) return;
+    resumed.current = true;
+    const target = takeResumeTarget(location.pathname);
+    if (target) {
+      navigate(target, { replace: true });
+      toast("Back where you were before the connection dropped", { icon: "↩️", id: "resumed" });
+    }
+  }, [location.pathname, navigate]);
+
+  useEffect(() => { rememberLocation(path); }, [path]);
+  useEffect(() => { if (online) clearInterrupted(); else markInterrupted(); }, [online, path]);
+}
+
 export default function App() {
-  const ready = useAuthStore((s) => s.ready);
   useEffect(() => { restoreSession(); }, []);
-  if (!ready) return <PageLoader />;
+  usePageMemory();
 
   return (
     <>
@@ -65,6 +88,7 @@ export default function App() {
 
         <Route path="*" element={<NotFound />} />
       </Routes>
+      <ConnectionBanner />
     </>
   );
 }

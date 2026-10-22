@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import {
   ArrowRight, CalendarClock, Copy, Download, ExternalLink, Pencil, Shuffle, Trash2, UserPlus, Users, X,
@@ -21,6 +21,7 @@ import { STAGE_LABEL, qualifiersPerPool } from '../lib/cricket'
 import { useLiveUpdates } from '../lib/live'
 
 type Tab = 'teams' | 'matches' | 'table' | 'knockouts' | 'settings'
+const TABS: Tab[] = ['teams', 'matches', 'table', 'knockouts', 'settings']
 interface Scorer { id: string; email: string; username: string }
 
 const STEP_INFO: Record<NextStep, { title: string; body: string; action?: string; endpoint?: string; confirm?: string }> = {
@@ -57,7 +58,10 @@ export default function TournamentDetail() {
   const [nextStep, setNextStep] = useState<NextStep>('generate_fixtures')
   const [scorers, setScorers] = useState<Scorer[]>([])
   const [loading, setLoading] = useState(true)
-  const [tab, setTab] = useState<Tab | null>(null)
+  // The open tab lives in the URL (?tab=…) so a reload or resume lands on the same tab.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const tab = (TABS.includes(searchParams.get('tab') as Tab) ? searchParams.get('tab') : null) as Tab | null
+  const setTab = (t: Tab) => setSearchParams({ tab: t }, { replace: true })
   const [busy, setBusy] = useState(false)
 
   const [newTeam, setNewTeam] = useState('')
@@ -82,7 +86,8 @@ export default function TournamentDetail() {
       setMatches(m.data)
       setStandings(s.data)
       setNextStep(prog.data.next_step)
-      if (t.data.is_owner) setScorers((await api.get(`/tournaments/${id}/scorers/`)).data)
+      // Not needed to show the page (and never saved offline), so it must not hold it up.
+      if (t.data.is_owner) api.get(`/tournaments/${id}/scorers/`).then((r) => setScorers(r.data)).catch(() => {})
     } catch (err) {
       toast.error(apiError(err, 'Could not load the tournament.'))
     } finally {
