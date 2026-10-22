@@ -7,8 +7,7 @@ from rest_framework import views
 from rest_framework.permissions import IsAuthenticated
 
 from apps.matches.models import Match
-from apps.scoring.models import Ball
-from apps.scoring.stats import compute_player_stats
+from apps.scoring.stats import compute_player_stats, counted_balls
 from apps.teams.models import Player, Team
 from apps.tournament.access import get_owned_tournament
 from apps.tournament.standings import compute_standings
@@ -55,7 +54,7 @@ class ExportTournamentView(views.APIView):
                 m.winner.name if m.winner else "—", m.result_summary, m.mom_player.name if m.mom_player else "—",
             ])
 
-        stats = compute_player_stats(Ball.objects.filter(innings__match__tournament=tournament))
+        stats = compute_player_stats(counted_balls().filter(innings__match__tournament=tournament))
         players = list(Player.objects.filter(team__tournament=tournament).select_related("team"))
 
         ws_bat = wb.create_sheet("Batting")

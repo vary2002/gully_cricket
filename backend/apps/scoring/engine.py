@@ -21,6 +21,7 @@ from .models import Ball
 
 W = Ball.WicketType
 LIVE_STATUSES = (Match.Status.TOSS, Match.Status.IN_PROGRESS, Match.Status.INNINGS_BREAK)
+SUPER_OVER_WICKETS = 2  # ICC: a super-over innings ends after one over or two wickets
 STRIKER_ONLY_DISMISSALS = {W.BOWLED, W.CAUGHT, W.LBW, W.STUMPED, W.HIT_WICKET}
 ALLOWED_DISMISSALS = {
     None: set(W.values),
@@ -188,18 +189,35 @@ def refresh_innings(innings, balls=None):
     return balls
 
 
-def _innings_done(innings, balls, overs, chase_target=None):
-    if legal_count(balls) >= overs * 6:
+def innings_overs(innings):
+    return 1 if innings.super_over else match_overs(innings.match)
+
+
+def innings_max_wickets(innings):
+    full = max_wickets(innings.batting_team, innings.match.tournament)
+    return min(SUPER_OVER_WICKETS, full) if innings.super_over else full
+
+
+def _innings_done(innings, balls, chase_target=None):
+    if legal_count(balls) >= innings_overs(innings) * 6:
         return True
-    if innings.total_wickets >= max_wickets(innings.batting_team, innings.match.tournament):
+    if innings.total_wickets >= innings_max_wickets(innings):
         return True
     return chase_target is not None and innings.total_runs >= chase_target
 
 
-def _result(match, inn1, inn2, balls2, overs):
-    """Return (winner_id, summary)."""
+def _mark_done(innings, done):
+    if innings.is_completed != done:
+        innings.is_completed = done
+        if done:
+            innings.striker = innings.non_striker = innings.bowler = None
+        innings.save(update_fields=["is_completed", "striker", "non_striker", "bowler"])
+
+
+def _main_result(inn1, inn2, balls2, overs):
+    """(winner_id, summary) for the main innings, or (None, None) on a tie."""
     if inn2.total_runs > inn1.total_runs:
-        wkts_left = max_wickets(inn2.batting_team, match.tournament) - inn2.total_wickets
+        wkts_left = innings_max_wickets(inn2) - inn2.total_wickets
         balls_left = overs * 6 - legal_count(balls2)
         tail = f" ({balls_left} ball{'s' if balls_left != 1 else ''} left)" if balls_left > 0 else ""
         return inn2.batting_team_id, (
@@ -208,13 +226,59 @@ def _result(match, inn1, inn2, balls2, overs):
     if inn1.total_runs > inn2.total_runs:
         diff = inn1.total_runs - inn2.total_runs
         return inn1.batting_team_id, f"{inn1.batting_team.name} won by {diff} run{'s' if diff != 1 else ''}"
+    return None, None
 
+
+def _drop_super_overs(match, after_round=0):
+    match.innings.filter(super_over__gt=after_round).delete()
+    match.super_overs.filter(round__gt=after_round).delete()
+
+
+def _ordinal(n):
+    return {1: "", 2: " 2nd", 3: " 3rd"}.get(n, f" {n}th")
+
+
+def _sync_super_overs(match, innings):
+    """Resolve super-over rounds in order. Returns (status, winner_id, summary)."""
+    from apps.matches.models import SuperOver
+
+    rounds = {}
+    for inn in innings:
+        if inn.super_over:
+            rounds.setdefault(inn.super_over, []).append(inn)
+
+    for rnd in sorted(rounds):
+        first, second = sorted(rounds[rnd], key=lambda i: i.innings_number)
+        balls_a, balls_b = refresh_innings(first), refresh_innings(second)
+        done_a = _innings_done(first, balls_a)
+        done_b = done_a and bool(balls_b) and _innings_done(second, balls_b, chase_target=first.total_runs + 1)
+        _mark_done(first, done_a)
+        _mark_done(second, done_b)
+        if not done_b:
+            match.super_overs.filter(round__gte=rnd).delete()
+            _drop_super_overs(match, after_round=rnd)
+            return Match.Status.IN_PROGRESS, None, f"Match tied —{_ordinal(rnd)} super over in progress"
+
+        runs = {first.batting_team_id: first.total_runs, second.batting_team_id: second.total_runs}
+        winner = None
+        if second.total_runs != first.total_runs:
+            winner = max(runs, key=runs.get)
+        SuperOver.objects.update_or_create(
+            match=match, round=rnd,
+            defaults={"team1_runs": runs[match.team1_id], "team2_runs": runs[match.team2_id], "winner_id": winner},
+        )
+        if winner:
+            _drop_super_overs(match, after_round=rnd)
+            name = match.team1.name if winner == match.team1_id else match.team2.name
+            return Match.Status.COMPLETED, winner, f"Match tied — {name} won the{_ordinal(rnd)} super over"
+
+    # No ball-by-ball round in progress: use any result typed in by hand.
     decided = match.super_overs.filter(winner__isnull=False).order_by("-round").first()
     if decided:
-        return decided.winner_id, f"Match tied — {decided.winner.name} won the super over"
-    if match.stage == Match.Stage.POOL:
-        return None, "Match tied"
-    return None, "Match tied — super over needed"
+        return Match.Status.COMPLETED, decided.winner_id, f"Match tied — {decided.winner.name} won the super over"
+    if match.super_overs.exists():
+        return Match.Status.COMPLETED, None, "Super over tied — play another super over"
+    return Match.Status.COMPLETED, None, "Match tied — super over needed"
 
 
 def sync_match(match):
@@ -223,33 +287,34 @@ def sync_match(match):
 
     if match.status in (Match.Status.FORFEITED, Match.Status.ABANDONED, Match.Status.SCHEDULED):
         return match
-    innings = {i.innings_number: i for i in match.innings.select_related("batting_team", "match")}
-    inn1, inn2 = innings.get(1), innings.get(2)
+    all_innings = list(match.innings.select_related("batting_team", "match__tournament").order_by("innings_number"))
+    main = {i.innings_number: i for i in all_innings if not i.super_over}
+    inn1, inn2 = main.get(1), main.get(2)
     if not inn1 or not inn2:
         return match
 
     overs = match_overs(match)
     balls1 = refresh_innings(inn1)
     balls2 = refresh_innings(inn2)
-    done1 = _innings_done(inn1, balls1, overs)
-    done2 = done1 and bool(balls2) and _innings_done(inn2, balls2, overs, chase_target=inn1.total_runs + 1)
-
-    for inn, done in ((inn1, done1), (inn2, done2)):
-        if inn.is_completed != done:
-            inn.is_completed = done
-            if done:
-                inn.striker = inn.non_striker = inn.bowler = None
-            inn.save(update_fields=["is_completed", "striker", "non_striker", "bowler"])
+    done1 = _innings_done(inn1, balls1)
+    done2 = done1 and bool(balls2) and _innings_done(inn2, balls2, chase_target=inn1.total_runs + 1)
+    _mark_done(inn1, done1)
+    _mark_done(inn2, done2)
 
     old = (match.status, match.winner_id, match.result_summary)
     if done2:
-        match.status = Match.Status.COMPLETED
-        match.winner_id, match.result_summary = _result(match, inn1, inn2, balls2, overs)
-        if inn1.total_runs != inn2.total_runs:
-            match.super_overs.all().delete()
+        winner, summary = _main_result(inn1, inn2, balls2, overs)
+        if winner:
+            match.status, match.winner_id, match.result_summary = Match.Status.COMPLETED, winner, summary
+            _drop_super_overs(match)
+        elif match.stage == Match.Stage.POOL:
+            match.status, match.winner_id, match.result_summary = Match.Status.COMPLETED, None, "Match tied"
+            _drop_super_overs(match)
+        else:
+            match.status, match.winner_id, match.result_summary = _sync_super_overs(match, all_innings)
     else:
         match.winner_id, match.result_summary = None, ""
-        match.super_overs.all().delete()
+        _drop_super_overs(match)
         if done1:
             started = balls2 or (inn2.striker_id and inn2.non_striker_id and inn2.bowler_id)
             match.status = Match.Status.IN_PROGRESS if started else Match.Status.INNINGS_BREAK
@@ -383,6 +448,15 @@ def undo_last_ball(match):
     """Delete the most recent delivery of the match and restore the crease before it."""
     match = _lock(match)
     _guard_editable(match)
+    latest_round = match.innings.filter(super_over__gt=0).order_by("-innings_number").first()
+    if latest_round is not None:
+        pair = match.innings.filter(super_over=latest_round.super_over)
+        if not Ball.objects.filter(innings__in=pair).exists():
+            pair.delete()  # started by mistake: cancel it
+            sync_match(match)
+            touch(match)
+            return {"cancelled_super_over": latest_round.super_over}
+
     last = (
         Ball.objects.filter(innings__match=match)
         .select_related("innings")
@@ -393,8 +467,7 @@ def undo_last_ball(match):
         raise ValidationError("There are no balls to undo.")
 
     innings = last.innings
-    if innings.innings_number == 1:
-        match.innings.filter(innings_number=2).update(striker=None, non_striker=None, bowler=None)
+    match.innings.filter(innings_number__gt=innings.innings_number).update(striker=None, non_striker=None, bowler=None)
     innings.is_completed = False
     innings.striker_id, innings.non_striker_id, innings.bowler_id = (
         last.striker_id, last.non_striker_id, last.bowler_id,
@@ -429,6 +502,32 @@ def rewind_to(match, ball_id):
     sync_match(match)
     touch(match)
     return removed
+
+
+@transaction.atomic
+def start_super_over(match):
+    """Add the next super-over round (two one-over innings) to a tied knockout match."""
+    match = _lock(match)
+    if match.stage == Match.Stage.POOL:
+        raise ValidationError("Super overs are only for knockout matches.")
+    if match.status != Match.Status.COMPLETED or match.winner_id:
+        raise ValidationError("A super over is only needed when a knockout match is tied.")
+
+    innings = list(match.innings.order_by("innings_number"))
+    previous = innings[-1]  # the side that batted second last time bats first now (ICC)
+    played = max([i.super_over for i in innings] + list(match.super_overs.values_list("round", flat=True)))
+    rnd = played + 1
+    Innings.objects.create(match=match, innings_number=previous.innings_number + 1, super_over=rnd,
+                           batting_team_id=previous.batting_team_id, bowling_team_id=previous.bowling_team_id)
+    Innings.objects.create(match=match, innings_number=previous.innings_number + 2, super_over=rnd,
+                           batting_team_id=previous.bowling_team_id, bowling_team_id=previous.batting_team_id)
+    match.status, match.result_summary = Match.Status.IN_PROGRESS, f"Match tied —{_ordinal(rnd)} super over in progress"
+    match.save(update_fields=["status", "result_summary"])
+    from apps.tournament.lifecycle import on_match_result_changed
+
+    on_match_result_changed(match)
+    touch(match)
+    return rnd
 
 
 @transaction.atomic

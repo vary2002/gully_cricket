@@ -13,7 +13,7 @@ from . import engine
 from .live import build_live_state, match_version
 from .models import Ball
 from .serializers import BallInputSerializer
-from .stats import compute_player_stats
+from .stats import compute_player_stats, counted_balls
 
 
 def _public_match(pk):
@@ -117,7 +117,7 @@ class TournamentStatsView(views.APIView):
 
     def get(self, request, tournament_id):
         tournament = get_public_tournament(tournament_id)
-        stats = compute_player_stats(Ball.objects.filter(innings__match__tournament=tournament))
+        stats = compute_player_stats(counted_balls().filter(innings__match__tournament=tournament))
         rows = _player_rows(stats, Player.objects.filter(team__tournament=tournament).select_related("team"))
 
         batting = sorted([r for r in rows if r["innings"]],
@@ -139,7 +139,7 @@ class PlayerProfileView(views.APIView):
         player = get_object_or_404(
             Player.objects.select_related("team__tournament"), pk=player_id, team__tournament__is_deleted=False
         )
-        balls = Ball.objects.filter(innings__match__tournament=player.team.tournament)
+        balls = counted_balls().filter(innings__match__tournament=player.team.tournament)
         involved = balls.filter(
             Q(striker=player) | Q(non_striker=player) | Q(bowler=player) | Q(fielder=player)
         ).values_list("innings__match_id", flat=True).distinct()

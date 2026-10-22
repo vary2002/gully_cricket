@@ -40,6 +40,11 @@ def _blank():
     }
 
 
+def counted_balls():
+    """Balls that count towards player statistics: super overs are excluded."""
+    return Ball.objects.filter(innings__super_over=0)
+
+
 def compute_player_stats(balls):
     """`balls` is a Ball queryset (or iterable). Returns {player_id: stats dict}."""
     if hasattr(balls, "select_related"):

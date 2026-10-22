@@ -8,7 +8,7 @@ class InningsSerializer(serializers.ModelSerializer):
     class Meta:
         model = Innings
         fields = (
-            "id", "match", "innings_number", "batting_team", "bowling_team",
+            "id", "match", "innings_number", "super_over", "batting_team", "bowling_team",
             "total_runs", "total_wickets", "total_overs", "extras", "is_completed",
             "striker", "non_striker", "bowler",
         )

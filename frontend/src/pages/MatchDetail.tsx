@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { ExternalLink, Radio, Star, Trophy } from 'lucide-react'
 import api, { apiError } from '../services/api'
@@ -12,11 +12,12 @@ import { Modal } from '../components/ui/Modal'
 import { PageLoader } from '../components/ui/Spinner'
 import { TeamBadge } from '../components/ui/TeamBadge'
 import { InningsScorecard } from '../components/match/Scorecard'
-import { DONE_STATUSES, LIVE_STATUSES, STAGE_LABEL, formatDateTime, playerMapOf } from '../lib/cricket'
+import { DONE_STATUSES, LIVE_STATUSES, STAGE_LABEL, formatDateTime, oversText, playerMapOf } from '../lib/cricket'
 import { useLiveUpdates } from '../lib/live'
 
 export default function MatchDetail() {
   const { id } = useParams<{ id: string }>()
+  const navigate = useNavigate()
   const [state, setState] = useState<LiveState | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -26,6 +27,7 @@ export default function MatchDetail() {
   const [showMom, setShowMom] = useState(false)
   const [superOver, setSuperOver] = useState({ team1_runs: '', team2_runs: '' })
   const [overs, setOvers] = useState('')
+  const [quickSuperOver, setQuickSuperOver] = useState(false)
 
   const load = useCallback(async () => {
     if (!id) return
@@ -57,6 +59,8 @@ export default function MatchDetail() {
   const ballsBowled = state.innings.some((b) => b.balls.length > 0)
   const canToss = state.can_score && (match.status === 'SCHEDULED' || (match.status === 'TOSS' && !ballsBowled))
   const needsSuperOver = state.can_score && match.status === 'COMPLETED' && !match.winner && match.stage !== 'POOL'
+  // ICC: whoever batted second last time bats first in the (next) super over.
+  const lastBattingSecond = state.innings[state.innings.length - 1]?.innings.batting_team
   const mom = match.mom_player ? playerMap[match.mom_player] : null
 
   async function act(fn: () => Promise<unknown>, success: string) {
@@ -100,7 +104,7 @@ export default function MatchDetail() {
         {/* Header */}
         <section className="glass rounded-3xl p-5 md:p-8">
           <div className="flex items-center justify-between mb-6 text-sm text-ink-400">
-            <span>Match {match.match_number} · {STAGE_LABEL[match.stage]} · {match.effective_overs} overs</span>
+            <span>Match {match.match_number} · {STAGE_LABEL[match.stage]} · {oversText(match.effective_overs)}</span>
             <Badge status={match.status} />
           </div>
           <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-4">
@@ -179,11 +183,22 @@ export default function MatchDetail() {
         {needsSuperOver && (
           <section className="rounded-3xl border border-neon-amber/30 bg-neon-amber/[.05] p-5 md:p-6 space-y-4">
             <h2 className="font-display font-semibold text-lg">Super over</h2>
-            <p className="text-sm text-ink-300">The match is tied. Play a super over and enter each team's runs. If it's tied again, play another.</p>
+            <p className="text-sm text-ink-300">
+              The match is tied. Each side gets one over (two wickets and they're out); {teamMap[lastBattingSecond]?.name} bat first.
+              If it's tied again, play another.
+            </p>
             {(match.super_overs ?? []).map((so) => (
-              <p key={so.id} className="text-sm text-ink-400">Round {so.round}: {teamMap[match.team1]?.name} {so.team1_runs} – {so.team2_runs} {teamMap[match.team2]?.name}</p>
+              <p key={so.id} className="text-sm text-ink-400">Super over {so.round}: {teamMap[match.team1]?.name} {so.team1_runs} – {so.team2_runs} {teamMap[match.team2]?.name}</p>
             ))}
-            <form className="grid grid-cols-2 gap-3" onSubmit={(e) => {
+            <Button size="lg" className="w-full" loading={busy} onClick={() =>
+              act(() => api.post(`/matches/${id}/super-over/start/`), 'Super over started').then((ok) => ok && navigate(`/matches/${id}/live`))
+            }>
+              Score the super over ball by ball
+            </Button>
+            <button type="button" className="text-sm text-ink-400 underline" onClick={() => setQuickSuperOver((v) => !v)}>
+              {quickSuperOver ? 'Hide' : 'Already played it? Just enter the result'}
+            </button>
+            {quickSuperOver && <form className="grid grid-cols-2 gap-3" onSubmit={(e) => {
               e.preventDefault()
               act(() => api.post(`/matches/${id}/super-over/`, {
                 team1_runs: Number(superOver.team1_runs), team2_runs: Number(superOver.team2_runs),
@@ -194,7 +209,7 @@ export default function MatchDetail() {
               <Input label={`${teamMap[match.team2]?.name} runs`} type="number" min={0} required value={superOver.team2_runs}
                 onChange={(e) => setSuperOver({ ...superOver, team2_runs: e.target.value })} />
               <Button type="submit" loading={busy} className="col-span-2">Save super over</Button>
-            </form>
+            </form>}
           </section>
         )}
 
@@ -238,7 +253,13 @@ export default function MatchDetail() {
         )}
 
         {/* Scorecards */}
-        {state.innings.filter((b) => b.balls.length > 0).map((b) => (
+        {state.innings.filter((b) => b.balls.length > 0 && !b.innings.super_over).map((b) => (
+          <InningsScorecard key={b.innings.id} bundle={b} teamMap={teamMap} playerMap={playerMap} live={live} />
+        ))}
+        {state.innings.some((b) => b.innings.super_over && b.balls.length > 0) && (
+          <h2 className="font-display font-semibold text-lg pt-2">Super over</h2>
+        )}
+        {state.innings.filter((b) => b.balls.length > 0 && b.innings.super_over).map((b) => (
           <InningsScorecard key={b.innings.id} bundle={b} teamMap={teamMap} playerMap={playerMap} live={live} />
         ))}
       </main>

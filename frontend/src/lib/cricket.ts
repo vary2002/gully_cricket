@@ -94,7 +94,7 @@ export function runRate(runs: number, balls: number) {
 
 /** Chase summary: "Need 23 from 14 balls" (null when not chasing). */
 export function chaseInfo(inn: Innings | undefined, target: number | null, overs: number) {
-  if (!inn || inn.innings_number !== 2 || !target || inn.is_completed) return null;
+  if (!inn || !target || inn.is_completed) return null;
   const need = Math.max(0, target - inn.total_runs);
   const ballsLeft = Math.max(0, overs * 6 - oversToBalls(inn.total_overs));
   return { need, ballsLeft, rrr: ballsLeft ? ((need * 6) / ballsLeft).toFixed(2) : "—" };
@@ -105,6 +105,16 @@ export function formatDateTime(iso: string | null | undefined) {
   return new Date(iso).toLocaleString(undefined, {
     weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit",
   });
+}
+
+/** "1 over", "6 overs". */
+export function oversText(n: number) {
+  return `${n} over${n === 1 ? "" : "s"}`;
+}
+
+export function inningsLabel(inn: Innings) {
+  if (inn.super_over) return `Super over${inn.super_over > 1 ? ` ${inn.super_over}` : ""}`;
+  return inn.innings_number === 1 ? "1st innings" : "2nd innings";
 }
 
 /** How many teams per pool reach the semi-finals. */

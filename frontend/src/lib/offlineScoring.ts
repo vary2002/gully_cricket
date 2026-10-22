@@ -132,7 +132,7 @@ export function applyAction(state: LiveState, action: QueuedAction): LiveState {
   inn.bowler = bowler;
 
   // Innings over? (the server decides the next step once back online)
-  const chased = inn.innings_number === 2 && !!next.target && inn.total_runs >= next.target;
+  const chased = !!next.target && inn.total_runs >= next.target;
   if (legalNow >= next.overs * 6 || inn.total_wickets >= bundle.max_wickets || chased) {
     inn.is_completed = true;
     inn.striker = inn.non_striker = inn.bowler = null;

@@ -12,6 +12,7 @@ urlpatterns = [
     path("matches/<uuid:pk>/forfeit/", views.ForfeitView.as_view(), name="match-forfeit"),
     path("matches/<uuid:pk>/abandon/", views.AbandonView.as_view(), name="match-abandon"),
     path("matches/<uuid:pk>/super-over/", views.SuperOverView.as_view(), name="super-over"),
+    path("matches/<uuid:pk>/super-over/start/", views.SuperOverStartView.as_view(), name="super-over-start"),
     path("matches/<uuid:pk>/mom/", views.MOMRecommendationView.as_view(), name="mom-recommendation"),
     path("matches/<uuid:pk>/mom/override/", views.MOMOverrideView.as_view(), name="mom-override"),
 ]

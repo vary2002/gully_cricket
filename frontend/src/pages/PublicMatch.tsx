@@ -10,7 +10,7 @@ import { TeamBadge } from "../components/ui/TeamBadge";
 import { InningsScorecard } from "../components/match/Scorecard";
 import {
   BALL_TONE_CLASS, LIVE_STATUSES, STAGE_LABEL, ballLabel, ballTone, chaseInfo, formatDateTime,
-  isLegal, oversToBalls, playerMapOf, runRate,
+  isLegal, oversText, oversToBalls, playerMapOf, runRate,
 } from "../lib/cricket";
 import { buildCommentary, computeBatting, computeBowling } from "../lib/matchStats";
 import { useLiveUpdates } from "../lib/live";
@@ -57,6 +57,8 @@ export default function PublicMatch() {
   const { match } = state;
   const teamMap = Object.fromEntries(state.teams.map((t) => [t.id, t]));
   const played = state.innings.filter((b) => b.balls.length > 0);
+  const mainPlayed = played.filter((b) => !b.innings.super_over);
+  const superOvers = played.filter((b) => b.innings.super_over);
   const active = state.innings.find((b) => b.innings.innings_number === state.active_innings);
   const inn = active?.innings;
   const chase = chaseInfo(inn, state.target, state.overs);
@@ -101,7 +103,7 @@ export default function PublicMatch() {
         {/* Scoreboard */}
         <section className={`rounded-3xl p-5 md:p-8 border ${isLive ? "border-live/30 mesh-live" : "border-white/5 glass"}`}>
           <div className="flex items-center justify-between text-sm text-ink-400 mb-5">
-            <span>Match {match.match_number} · {STAGE_LABEL[match.stage]} · {state.overs} overs</span>
+            <span>Match {match.match_number} · {STAGE_LABEL[match.stage]} · {oversText(match.effective_overs)}</span>
             <Badge status={match.status} />
           </div>
           <div className="space-y-3">
@@ -150,6 +152,18 @@ export default function PublicMatch() {
           </div>
         </section>
 
+        {match.super_overs && match.super_overs.length > 0 && (
+          <section className="rounded-2xl border border-neon-amber/30 bg-neon-amber/[.06] p-4 space-y-1">
+            <p className="text-xs uppercase tracking-wider text-neon-amber">Super over</p>
+            {match.super_overs.map((so) => (
+              <p key={so.id} className="tabular-nums">
+                {match.super_overs!.length > 1 && <span className="text-ink-400">#{so.round} · </span>}
+                {teamMap[match.team1]?.name} <strong>{so.team1_runs}</strong> – <strong>{so.team2_runs}</strong> {teamMap[match.team2]?.name}
+              </p>
+            ))}
+          </section>
+        )}
+
         {mom && (
           <Link to={`/p/${mom.id}`} className="glass rounded-2xl p-4 flex items-center gap-3 hover:border-white/20">
             <Star className="w-6 h-6 text-neon-amber" />
@@ -193,7 +207,7 @@ export default function PublicMatch() {
             {played.length === 0 ? (
               <p className="glass rounded-2xl p-8 text-center text-ink-500">The scorecard appears after the first ball.</p>
             ) : (
-              [...played].reverse().map((b) => (
+              [...superOvers, ...[...mainPlayed].reverse()].map((b) => (
                 <InningsScorecard key={b.innings.id} bundle={b} teamMap={teamMap} playerMap={playerMap} live={isLive} />
               ))
             )}

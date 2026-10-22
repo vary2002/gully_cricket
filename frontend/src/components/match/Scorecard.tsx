@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 import type { InningsBundle, Player, Team } from '../../types'
 import { computeBatting, computeBowling, computeExtras, computeFallOfWickets } from '../../lib/matchStats'
+import { inningsLabel } from '../../lib/cricket'
 import { TeamBadge } from '../ui/TeamBadge'
 
 /** Full scorecard for one innings: batting, extras, bowling, fall of wickets. */
@@ -24,7 +25,7 @@ export function InningsScorecard({ bundle, teamMap, playerMap, live }: {
           <TeamBadge name={batting?.name} size="sm" />
           <div className="min-w-0">
             <p className="font-semibold truncate">{batting?.name}</p>
-            <p className="text-xs text-ink-500">{inn.innings_number === 1 ? '1st innings' : '2nd innings'}{live && !inn.is_completed ? ' · batting now' : ''}</p>
+            <p className={`text-xs ${inn.super_over ? 'text-neon-amber' : 'text-ink-500'}`}>{inningsLabel(inn)}{live && !inn.is_completed ? ' · batting now' : ''}</p>
           </div>
         </div>
         <p className="tabular-nums text-right shrink-0">

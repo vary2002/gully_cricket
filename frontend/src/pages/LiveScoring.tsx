@@ -8,7 +8,7 @@ import { type BallInput, type QueuedAction, applyAction, isNetworkError, loadQue
 import { PageLoader } from '../components/ui/Spinner'
 import { Modal } from '../components/ui/Modal'
 import { Button } from '../components/ui/Button'
-import { BALL_TONE_CLASS, WICKET_LABEL, ballLabel, ballPosition, ballTone, chaseInfo, isLegal, oversToBalls, runRate } from '../lib/cricket'
+import { BALL_TONE_CLASS, WICKET_LABEL, ballLabel, ballPosition, ballTone, chaseInfo, inningsLabel, isLegal, oversText, oversToBalls, runRate } from '../lib/cricket'
 import { computeBatting, computeBowling } from '../lib/matchStats'
 import { useLiveUpdates } from '../lib/live'
 
@@ -161,6 +161,19 @@ export default function LiveScoring() {
     toast('No signal: saved on this phone. It will sync automatically.', { id: 'offline', icon: '📵' })
   }
 
+  async function startSuperOver() {
+    setSending(true)
+    try {
+      await api.post(`/matches/${id}/super-over/start/`)
+      await load()
+      toast.success('Super over — pick the batters and the bowler')
+    } catch (err) {
+      toast.error(apiError(err))
+    } finally {
+      setSending(false)
+    }
+  }
+
   async function undo() {
     if (queue.length) {
       const next = queue.slice(0, -1)
@@ -173,7 +186,7 @@ export default function LiveScoring() {
     try {
       const res = await api.post(`/matches/${id}/undo-ball/`)
       setServerState(res.data.state)
-      toast.success('Last ball undone')
+      toast.success(res.data.undone_ball?.cancelled_super_over ? 'Super over cancelled' : 'Last ball undone')
     } catch (err) {
       toast.error(apiError(err))
     } finally {
@@ -203,14 +216,18 @@ export default function LiveScoring() {
     return <Shell id={id!} title="Match finished">
       <div className="p-6 text-center space-y-5">
         <p className="text-2xl font-display font-bold">{match.result_summary || 'Finished'}</p>
-        {state.innings.map((b) => (
+        {state.innings.filter((b) => b.balls.length > 0).map((b) => (
           <p key={b.innings.id} className="text-ink-300">
+            {b.innings.super_over ? `${inningsLabel(b.innings)} · ` : ''}
             {state.teams.find((t) => t.id === b.innings.batting_team)?.name}: <strong>{b.innings.total_runs}/{b.innings.total_wickets}</strong> ({b.innings.total_overs})
           </p>
         ))}
         <div className="flex flex-col gap-3 max-w-xs mx-auto">
-          <Link to={`/matches/${id}`} className="bg-white text-ink-950 px-5 py-3 rounded-xl font-semibold">
-            {tiedKO ? 'Enter the super over' : 'Match page & player of the match'}
+          {tiedKO && (
+            <Button size="lg" loading={sending} onClick={startSuperOver}>Start the super over</Button>
+          )}
+          <Link to={`/matches/${id}`} className={tiedKO ? 'text-ink-300 underline' : 'bg-white text-ink-950 px-5 py-3 rounded-xl font-semibold'}>
+            {tiedKO ? 'Or enter the super-over result on the match page' : 'Match page & player of the match'}
           </Link>
           {status === 'COMPLETED' && (
             <Button variant="secondary" loading={sending} onClick={() => undo()}><Undo2 className="w-4 h-4" /> Undo last ball</Button>
@@ -299,10 +316,10 @@ export default function LiveScoring() {
     ? `Need ${chase.need} from ${chase.ballsLeft} ball${chase.ballsLeft === 1 ? '' : 's'} · RRR ${chase.rrr}`
     : status === 'INNINGS_BREAK' && state.target
       ? `Innings break · target ${state.target}`
-      : `CRR ${runRate(inn.total_runs, balls)} · ${state.overs} overs`
+      : `CRR ${runRate(inn.total_runs, balls)} · ${oversText(state.overs)}`
 
   return (
-    <Shell id={id!} title={`${batting?.name} batting`} right={
+    <Shell id={id!} title={inn.super_over ? `${inningsLabel(inn)} — ${batting?.name}` : `${batting?.name} batting`} right={
       <span className={`flex items-center gap-1 text-xs ${connected ? 'text-emerald-400' : 'text-amber-400'}`} title={connected ? 'Live updates on' : 'Reconnecting'}>
         {connected ? <Wifi className="w-4 h-4" /> : <WifiOff className="w-4 h-4" />}
       </span>
@@ -352,10 +369,17 @@ export default function LiveScoring() {
         )
       })()}
 
+      {inn.super_over > 0 && (
+        <p className="mx-4 mt-3 rounded-2xl border border-neon-amber/30 bg-neon-amber/10 px-4 py-2.5 text-sm text-amber-100">
+          {inningsLabel(inn)}: one over, two wickets and the innings is over.{' '}
+          {state.target ? `${batting?.name} need ${state.target} to win.` : `${batting?.name} bat first.`}
+        </p>
+      )}
+
       {/* Score */}
       <section className={`px-4 pt-4 pb-3 text-center ${status === 'INNINGS_BREAK' ? 'hidden' : ''}`}>
         <p className="text-5xl font-display font-bold tabular-nums">{inn.total_runs}/{inn.total_wickets}</p>
-        <p className="text-ink-400 mt-1 tabular-nums">{inn.total_overs} / {state.overs} overs</p>
+        <p className="text-ink-400 mt-1 tabular-nums">{inn.total_overs} of {oversText(state.overs)}</p>
         <p className="text-sm mt-1 text-neon-amber">{statusLine}</p>
         {bundle.free_hit_next && <p className="inline-block mt-2 px-3 py-1 rounded-full bg-amber-400 text-ink-950 text-sm font-bold">FREE HIT</p>}
       </section>

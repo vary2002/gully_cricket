@@ -10,11 +10,11 @@ function liveState(overs = 1): LiveState {
     teams: [],
     innings: [{
       innings: {
-        id: "inn1", match: "m", innings_number: 1, batting_team: "A", bowling_team: "B",
+        id: "inn1", match: "m", innings_number: 1, super_over: 0, batting_team: "A", bowling_team: "B",
         total_runs: 0, total_wickets: 0, total_overs: "0.0", extras: 0, is_completed: false,
         striker: "s", non_striker: "ns", bowler: "b",
       },
-      balls: [], max_wickets: 2, free_hit_next: false,
+      balls: [], overs, target: null, max_wickets: 2, free_hit_next: false,
     }],
     active_innings: 1, overs, target: null, can_score: true, is_owner: true,
   };
@@ -61,6 +61,14 @@ describe("applyAction (offline preview)", () => {
   it("counts leg-byes for the team, not the batter", () => {
     const b = play(liveState(), ball({ runs: 1, extra_type: "LEG_BYE" })).innings[0].balls[0];
     expect(b).toMatchObject({ runs_scored: 0, extra_runs: 1, is_legbye: true, total_runs: 1 });
+  });
+
+  it("ends a super-over chase as soon as the target is passed", () => {
+    const start = liveState(1);
+    start.target = 7;
+    start.innings[0].innings.super_over = 1;
+    const next = play(start, ball({ runs: 6 }), ball({ runs: 1 }));
+    expect(inn(next)).toMatchObject({ total_runs: 7, is_completed: true, total_overs: "0.2" });
   });
 
   it("matches a server ball that was saved before the signal dropped", () => {

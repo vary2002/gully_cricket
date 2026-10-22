@@ -80,6 +80,8 @@ export interface Innings {
   id: string;
   match: string;
   innings_number: number;
+  /** 0 for a normal innings, 1, 2, … for the innings of a super over. */
+  super_over: number;
   batting_team: string;
   bowling_team: string;
   total_runs: number;
@@ -150,6 +152,9 @@ export interface Ball {
 export interface InningsBundle {
   innings: Innings;
   balls: Ball[];
+  overs: number;
+  /** Runs needed to win, for the second innings of a pair once the first is over. */
+  target: number | null;
   max_wickets: number;
   free_hit_next: boolean;
 }

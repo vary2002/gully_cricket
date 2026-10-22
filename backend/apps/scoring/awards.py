@@ -2,16 +2,15 @@
 
 from apps.matches.models import Match
 
-from .models import Ball
-from .stats import compute_player_stats
+from .stats import compute_player_stats, counted_balls
 
 
 def calculate_player_points(match_or_tournament):
     """{player_id: MVP points} for a Match or a Tournament."""
     if isinstance(match_or_tournament, Match):
-        balls = Ball.objects.filter(innings__match=match_or_tournament)
+        balls = counted_balls().filter(innings__match=match_or_tournament)
     else:
-        balls = Ball.objects.filter(innings__match__tournament=match_or_tournament)
+        balls = counted_balls().filter(innings__match__tournament=match_or_tournament)
     return {pid: s["points"] for pid, s in compute_player_stats(balls).items()}
 
 
@@ -29,7 +28,7 @@ def _best(stats, prefer_team_players=None):
 
 def get_recommended_mom(match):
     """Highest MVP points in the match; ties go to the winning side."""
-    stats = compute_player_stats(Ball.objects.filter(innings__match=match))
+    stats = compute_player_stats(counted_balls().filter(innings__match=match))
     winners = set(match.winner.players.values_list("id", flat=True)) if match.winner_id else set()
     return _best(stats, winners)
 
@@ -46,7 +45,7 @@ def set_default_mom(match):
 
 def finalize_mot(tournament):
     """Determine the Man of the Tournament and save it."""
-    stats = compute_player_stats(Ball.objects.filter(innings__match__tournament=tournament))
+    stats = compute_player_stats(counted_balls().filter(innings__match__tournament=tournament))
     mot_id = _best(stats)
     tournament.mot_player_id = mot_id
     tournament.save(update_fields=["mot_player"])

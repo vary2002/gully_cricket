@@ -92,7 +92,9 @@ class Innings(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     match = models.ForeignKey(Match, on_delete=models.CASCADE, related_name="innings")
-    innings_number = models.PositiveIntegerField()  # 1 or 2
+    innings_number = models.PositiveIntegerField()  # 1, 2, then 3, 4, ... for super overs
+    # 0 = a normal innings; 1, 2, ... = which super over this innings belongs to.
+    super_over = models.PositiveSmallIntegerField(default=0)
     batting_team = models.ForeignKey(
         "teams.Team", on_delete=models.CASCADE, related_name="batting_innings"
     )

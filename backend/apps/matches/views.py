@@ -169,6 +169,19 @@ class AbandonView(views.APIView):
         return _response(match)
 
 
+class SuperOverStartView(views.APIView):
+    """Start the next super-over round of a tied knockout, to be scored ball by ball."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk):
+        from apps.scoring.engine import start_super_over
+
+        match = get_scorable_match(request.user, pk)
+        start_super_over(match)
+        return _response(match, status.HTTP_201_CREATED)
+
+
 class SuperOverView(views.APIView):
     """Record a super over for a tied knockout: {team1_runs, team2_runs}."""
 

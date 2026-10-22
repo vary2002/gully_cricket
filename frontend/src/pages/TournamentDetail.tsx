@@ -17,7 +17,7 @@ import { StandingsTable } from '../components/tournament/StandingsTable'
 import { Bracket } from '../components/tournament/Bracket'
 import { TournamentForm } from '../components/tournament/TournamentForm'
 import type { TournamentFormValues } from '../lib/tournamentForm'
-import { STAGE_LABEL, qualifiersPerPool } from '../lib/cricket'
+import { STAGE_LABEL, oversText, qualifiersPerPool } from '../lib/cricket'
 import { useLiveUpdates } from '../lib/live'
 
 type Tab = 'teams' | 'matches' | 'table' | 'knockouts' | 'settings'
@@ -150,9 +150,9 @@ export default function TournamentDetail() {
             </div>
             <h1 className="text-3xl font-display font-bold">{tournament.name}</h1>
             <p className="text-ink-400 mt-1 text-sm">
-              {tournament.team_count}/{tournament.total_teams} teams · {tournament.overs} overs ·{' '}
+              {tournament.team_count}/{tournament.total_teams} teams · {oversText(tournament.overs)} ·{' '}
               {tournament.pool_count === 1 ? 'one league' : `${tournament.pool_count} pools`} · up to {tournament.players_per_team} players
-              {tournament.max_overs_per_bowler ? ` · max ${tournament.max_overs_per_bowler} overs per bowler` : ''}
+              {tournament.max_overs_per_bowler ? ` · max ${oversText(tournament.max_overs_per_bowler)} per bowler` : ''}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
