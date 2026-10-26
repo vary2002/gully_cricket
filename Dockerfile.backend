@@ -1,4 +1,4 @@
-# ---------- Backend: Django on Gunicorn ----------
+# ---------- Backend: Django on Daphne (HTTP + WebSockets) ----------
 FROM python:3.12-slim AS backend
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -12,8 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev gcc && \
     rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements/prod.txt requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+# prod.txt includes base.txt, so copy the whole folder
+COPY backend/requirements/ requirements/
+RUN pip install --no-cache-dir -r requirements/prod.txt
 
 COPY backend/ .
 

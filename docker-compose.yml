@@ -4,6 +4,9 @@ services:
   db:
     image: postgres:16-alpine
     restart: unless-stopped
+    # Memory caps sized so the whole stack fits a 1 GB server; raise them in .env on a bigger one.
+    mem_limit: ${DB_MEM_LIMIT:-256m}
+    command: postgres -c shared_buffers=64MB -c max_connections=40
     volumes:
       - postgres_data:/var/lib/postgresql/data
     environment:
@@ -20,6 +23,9 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    mem_limit: ${REDIS_MEM_LIMIT:-48m}
+    # Everything stored here expires on its own (live-update messages, login grace, rate limits).
+    command: redis-server --maxmemory 32mb --maxmemory-policy volatile-lru --save ""
 
   # ---------- Django Backend (Daphne: HTTP + WebSockets) ----------
   backend:
@@ -27,6 +33,7 @@ services:
       context: .
       dockerfile: Dockerfile.backend
     restart: unless-stopped
+    mem_limit: ${BACKEND_MEM_LIMIT:-320m}
     depends_on:
       db:
         condition: service_healthy
@@ -43,6 +50,8 @@ services:
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       EMAIL_BACKEND: ${EMAIL_BACKEND:-django.core.mail.backends.console.EmailBackend}
       EMAIL_HOST: ${EMAIL_HOST:-}
+      EMAIL_PORT: ${EMAIL_PORT:-587}
+      EMAIL_USE_TLS: ${EMAIL_USE_TLS:-true}
       EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
       EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
       DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-Gully Cricket <no-reply@localhost>}
@@ -53,6 +62,10 @@ services:
       SECURE_HSTS_SECONDS: ${SECURE_HSTS_SECONDS:-0}
       JWT_ACCESS_TOKEN_LIFETIME: ${JWT_ACCESS_TOKEN_LIFETIME:-60}
       JWT_REFRESH_TOKEN_LIFETIME: ${JWT_REFRESH_TOKEN_LIFETIME:-10080}
+      AUTH_REFRESH_REUSE_GRACE_SECONDS: ${AUTH_REFRESH_REUSE_GRACE_SECONDS:-60}
+      DLS_G50: ${DLS_G50:-200}
+      # Proxies in front of Django: 1 = this nginx; 2 if a cloud load balancer sits in front of it.
+      NUM_PROXIES: ${NUM_PROXIES:-1}
     command: >
       sh -c "python manage.py migrate --noinput &&
              daphne -b 0.0.0.0 -p 8000 config.asgi:application"
@@ -65,6 +78,7 @@ services:
       args:
         VITE_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
     restart: unless-stopped
+    mem_limit: ${FRONTEND_MEM_LIMIT:-32m}
     depends_on:
       - backend
     ports:

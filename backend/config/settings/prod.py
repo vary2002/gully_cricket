@@ -31,6 +31,10 @@ SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=False, cast=bool)
 SECURE_HSTS_SECONDS = config("SECURE_HSTS_SECONDS", default=0, cast=int)
 SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_SECONDS > 0
 
+# Rate limits key on the client's IP. Behind nginx it's the last X-Forwarded-For entry; anything
+# earlier was sent by the client and can be faked. Add 1 per extra proxy (e.g. a cloud load balancer).
+REST_FRAMEWORK["NUM_PROXIES"] = config("NUM_PROXIES", default=1, cast=int)  # noqa: F405
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
