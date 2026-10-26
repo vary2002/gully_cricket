@@ -22,7 +22,7 @@ import { useLiveUpdates } from '../lib/live'
 
 type Tab = 'teams' | 'matches' | 'table' | 'knockouts' | 'settings'
 const TABS: Tab[] = ['teams', 'matches', 'table', 'knockouts', 'settings']
-interface Scorer { id: string; email: string; username: string }
+interface Scorer { id: string; email: string; username: string; name: string }
 
 const STEP_INFO: Record<NextStep, { title: string; body: string; action?: string; endpoint?: string; confirm?: string }> = {
   generate_fixtures: {
@@ -146,6 +146,9 @@ export default function TournamentDetail() {
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <div className="flex items-center gap-3 mb-2"><Badge status={tournament.status} />
+              <span className="text-sm text-ink-400" title="Viewers can search for this ID on the home page">
+                ID <span className="font-mono text-white">{tournament.code}</span>
+              </span>
               {!owner && <span className="text-sm text-neon-amber">You're a scorer here</span>}
             </div>
             <h1 className="text-3xl font-display font-bold">{tournament.name}</h1>
@@ -495,7 +498,7 @@ function SettingsPanel({ tournament, scorers, busy, registrationLink, onCopy, ac
             <ul className="divide-y divide-white/5">
               {scorers.map((s) => (
                 <li key={s.id} className="flex items-center justify-between py-2 text-sm">
-                  <span>{s.username} <span className="text-ink-500">· {s.email}</span></span>
+                  <span>{s.name || s.username} <span className="text-ink-500">· @{s.username} · {s.email}</span></span>
                   <IconBtn label="Remove scorer" danger onClick={() => act(() => api.delete(`/tournaments/${id}/scorers/`, { data: { user_id: s.id } }), 'Scorer removed')}>
                     <X className="w-4 h-4" />
                   </IconBtn>

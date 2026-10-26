@@ -25,6 +25,10 @@ export default function Dashboard() {
   const [filter, setFilter] = useState<Filter>('ALL')
   const navigate = useNavigate()
   const verified = useAuthStore((s) => s.user?.email_verified ?? true)
+  const canOrganize = useAuthStore((s) => s.user?.can_organize ?? false)
+  const createBlocked = !canOrganize
+    ? 'Only Subscribers can create tournaments. Ask an admin to upgrade your account.'
+    : !verified ? 'Confirm your email first' : undefined
 
   useEffect(() => {
     api.get('/tournaments/', { params: { mine: 1 } })
@@ -61,7 +65,7 @@ export default function Dashboard() {
       <Navbar
         breadcrumbs={[{ label: 'My tournaments' }]}
         actions={
-          <Button size="sm" disabled={!verified} title={verified ? undefined : 'Confirm your email first'}
+          <Button size="sm" disabled={!!createBlocked} title={createBlocked}
             onClick={() => { setForm(DEFAULT_TOURNAMENT_FORM); setShowCreate(true) }}>
             <Plus className="w-4 h-4" /> <span className="hidden sm:inline">New tournament</span>
           </Button>
@@ -95,8 +99,12 @@ export default function Dashboard() {
             <p className="text-ink-400 mb-8 max-w-md mx-auto">
               Create one, add teams (or share a sign-up link with captains), generate fixtures and start scoring.
             </p>
-            <Button size="lg" disabled={!verified} onClick={() => setShowCreate(true)}><Plus className="w-5 h-5" /> Create a tournament</Button>
-            {!verified && <p className="text-sm text-amber-200 mt-4">Confirm your email address first (see the banner above).</p>}
+            <Button size="lg" disabled={!!createBlocked} onClick={() => setShowCreate(true)}><Plus className="w-5 h-5" /> Create a tournament</Button>
+            {!canOrganize ? (
+              <p className="text-sm text-amber-200 mt-4 max-w-md mx-auto">
+                Your account can watch and score matches you're added to. To create tournaments, ask an admin to upgrade it to Subscriber.
+              </p>
+            ) : !verified && <p className="text-sm text-amber-200 mt-4">Confirm your email address first (see the banner above).</p>}
           </div>
         ) : (
           <>
@@ -119,6 +127,7 @@ export default function Dashboard() {
                   <h3 className="font-display font-bold text-xl leading-tight group-hover:text-neon-cyan transition">{t.name}</h3>
                   <p className="text-sm text-ink-500 mt-1">
                     Created {new Date(t.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+                    {' · '}ID <span className="font-mono text-ink-300">{t.code}</span>
                   </p>
                   <div className="flex items-center gap-4 text-sm text-ink-300 mt-5 pt-4 border-t border-white/5">
                     <span className="flex items-center gap-1.5"><Users className="w-4 h-4 text-ink-500" /> {t.team_count}/{t.total_teams} teams</span>

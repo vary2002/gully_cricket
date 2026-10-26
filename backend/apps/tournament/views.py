@@ -10,7 +10,7 @@ from rest_framework.response import Response
 
 from . import lifecycle
 from .access import get_owned_tournament, get_public_tournament
-from .models import Pool, Tournament
+from .models import Pool, Tournament, normalize_code
 from .serializers import STRUCTURAL_FIELDS, PoolSerializer, TournamentSerializer
 from .standings import compute_standings
 
@@ -18,7 +18,10 @@ PUBLIC_LIST_LIMIT = 100
 
 
 class TournamentListCreateView(generics.ListCreateAPIView):
-    """Public list of tournaments; `?mine=1` lists the ones you organize or score."""
+    """Public list of tournaments; `?mine=1` lists the ones you organize or score.
+
+    `?search=` matches part of the name or the exact tournament ID (e.g. "7K3M9P").
+    """
 
     serializer_class = TournamentSerializer
     permission_classes = [IsAuthenticatedOrReadOnly]
@@ -31,10 +34,21 @@ class TournamentListCreateView(generics.ListCreateAPIView):
             if not user.is_authenticated:
                 return qs.none()
             return qs.filter(Q(created_by=user) | Q(scorers=user)).distinct()
+        search = (self.request.query_params.get("search") or "").strip()[:100]
+        if search:
+            match = Q(name__icontains=search)
+            code = normalize_code(search)
+            if code:
+                match |= Q(code=code)
+            qs = qs.filter(match)
         return qs[:PUBLIC_LIST_LIMIT]
 
     @transaction.atomic
     def perform_create(self, serializer):
+        if not self.request.user.can_organize:
+            raise PermissionDenied(
+                "Only Subscribers can create tournaments. Ask an admin to upgrade your account."
+            )
         if settings.REQUIRE_EMAIL_VERIFICATION and not self.request.user.email_verified:
             raise PermissionDenied(
                 "Confirm your email address first — check your inbox for the link we sent."
@@ -99,7 +113,7 @@ class ScorerListView(views.APIView):
     def get(self, request, tournament_id):
         tournament = get_owned_tournament(request.user, tournament_id)
         return Response([
-            {"id": str(u.id), "email": u.email, "username": u.username}
+            {"id": str(u.id), "email": u.email, "username": u.username, "name": u.name}
             for u in tournament.scorers.all()
         ])
 

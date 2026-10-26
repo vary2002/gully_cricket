@@ -1,6 +1,7 @@
 """Accounts, permissions, public pages and team registration."""
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.core import mail
 
 from apps.tournament.lifecycle import generate_fixtures
@@ -9,7 +10,7 @@ pytestmark = pytest.mark.django_db
 
 
 def test_register_logs_in_and_login_is_case_insensitive(anon):
-    r = anon.post("/api/auth/register/", {"email": "New@Example.com", "username": "newbie",
+    r = anon.post("/api/auth/register/", {"name": "New Bie", "email": "New@Example.com", "username": "newbie",
                                            "password": "a-Strong-pass-99"}, format="json")
     assert r.status_code == 201, r.data
     assert r.data["access"] and "refresh" not in r.data  # refresh token only travels as a cookie
@@ -21,12 +22,48 @@ def test_register_logs_in_and_login_is_case_insensitive(anon):
 
 
 def test_register_rejects_weak_password_and_duplicate_email(anon, owner):
-    r = anon.post("/api/auth/register/", {"email": "x@example.com", "username": "x", "password": "12345678"},
+    r = anon.post("/api/auth/register/", {"name": "X", "email": "x@example.com", "username": "x", "password": "12345678"},
                   format="json")
     assert r.status_code == 400
-    r = anon.post("/api/auth/register/", {"email": "OWNER@example.com", "username": "y",
+    r = anon.post("/api/auth/register/", {"name": "Y", "email": "OWNER@example.com", "username": "y",
                                            "password": "a-Strong-pass-99"}, format="json")
     assert r.status_code == 400
+
+
+def test_register_needs_unique_username_but_names_can_repeat(anon, owner):
+    def register(**fields):
+        return anon.post("/api/auth/register/", {"password": "a-Strong-pass-99", **fields}, format="json")
+
+    r = register(name="Rahul", username="rahul1", email="r1@example.com")
+    assert r.status_code == 201 and r.data["user"]["name"] == "Rahul"
+    assert r.data["user"]["username"] == "rahul1"
+    assert register(name="Rahul", username="rahul2", email="r2@example.com").status_code == 201
+    r = register(name="Someone", username="RAHUL1", email="r3@example.com")
+    assert r.status_code == 400 and "username" in r.data
+    r = register(name="  ", username="rahul4", email="r4@example.com")
+    assert r.status_code == 400 and "name" in r.data
+
+
+def test_confirmation_email_has_a_button_and_a_text_fallback(anon):
+    anon.post("/api/auth/register/", {"name": "<b>Ravi</b>", "email": "ravi@example.com", "username": "ravi",
+                                       "password": "a-Strong-pass-99"}, format="json")
+    msg = mail.outbox[-1]
+    link = next(line for line in msg.body.splitlines() if "verify-email" in line)
+    html, mimetype = msg.alternatives[0]
+    assert mimetype == "text/html"
+    assert ">Confirm email</a>" in html and f'href="{link.replace("&", "&amp;")}"' in html
+    assert "&lt;b&gt;Ravi&lt;/b&gt;" in html and "<b>Ravi</b>" not in html  # names can't inject markup
+
+
+def test_resend_reports_mail_server_failure(client, owner, monkeypatch):
+    owner.email_verified = False
+    owner.save()
+
+    def broken(*args, **kwargs):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("apps.users.views.send_mail", broken)
+    assert client.post("/api/auth/verify-email/resend/").status_code == 503
 
 
 def test_refresh_cookie_rotates_and_logout_blacklists(anon, owner):
@@ -120,6 +157,23 @@ def test_mine_lists_owned_and_scoring_tournaments(make_tournament, client, stran
     assert len(c.get("/api/tournaments/?mine=1").data) == 1
 
 
+def test_public_search_by_name_or_tournament_id(anon, make_tournament):
+    summer = make_tournament(teams=0)
+    summer.name = "Summer Smash"
+    summer.save()
+    winter = make_tournament(teams=0)
+    assert len(summer.code) == 6 and summer.code != winter.code
+
+    def found(q):
+        return [t["id"] for t in anon.get("/api/tournaments/", {"search": q}).data]
+
+    assert found("smash") == [str(summer.id)]
+    assert found(f" #{summer.code.lower()} ") == [str(summer.id)]
+    assert set(found("")) == {str(summer.id), str(winter.id)}
+    assert found("no such cup") == []
+    assert anon.get(f"/api/tournaments/{summer.id}/").data["code"] == summer.code
+
+
 def test_public_registration(anon, client, make_tournament):
     t = make_tournament(teams=2, players=3)
     url = f"/api/tournaments/{t.id}/teams/public-register/"
@@ -197,10 +251,11 @@ def _link_params(body, path):
 
 
 def test_email_verification_flow_and_gate(anon):
-    r = anon.post("/api/auth/register/", {"email": "fresh@example.com", "username": "fresh",
+    r = anon.post("/api/auth/register/", {"name": "Fresh", "email": "fresh@example.com", "username": "fresh",
                                            "password": "a-Strong-pass-99"}, format="json")
     anon.credentials(HTTP_AUTHORIZATION=f"Bearer {r.data['access']}")
     assert len(mail.outbox) == 1 and "verify-email" in mail.outbox[0].body
+    get_user_model().objects.filter(email="fresh@example.com").update(role="SUBSCRIBER")
 
     payload = {"name": "Unverified Cup", "overs": 6, "total_teams": 4, "players_per_team": 6, "pool_count": 1}
     r = anon.post("/api/tournaments/", payload, format="json")

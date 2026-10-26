@@ -16,7 +16,8 @@ def _clear_throttle_cache():
 @pytest.fixture
 def owner(db):
     return get_user_model().objects.create_user(
-        email="owner@example.com", username="owner", password="pw-Secret-123", email_verified=True
+        email="owner@example.com", username="owner", password="pw-Secret-123", email_verified=True,
+        role="SUBSCRIBER",
     )
 
 

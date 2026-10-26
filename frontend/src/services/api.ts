@@ -4,7 +4,12 @@ import { RECONNECT_GRACE_MS, isNetworkLike, retryDelay, useConnection, waitForRe
 
 export const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 
-type Config = InternalAxiosRequestConfig & { _retry?: boolean; _netStart?: number; _netTries?: number };
+type Config = InternalAxiosRequestConfig & {
+  _retry?: boolean;
+  _anonymous?: boolean;
+  _netStart?: number;
+  _netTries?: number;
+};
 
 const api = axios.create({
   baseURL: API_BASE,
@@ -15,11 +20,31 @@ const api = axios.create({
 // Auth calls that must never wait for, or trigger, a token refresh.
 const PUBLIC_AUTH = /\/auth\/(login|register|refresh|logout|social-login|password-reset|verify-email\/$)/;
 
-api.interceptors.request.use(async (config) => {
+// When the current access token runs out, by this device's clock. Measured from when the
+// token was first used (right after it arrived), so a wrong device clock doesn't matter.
+let tokenSeen: string | null = null;
+let tokenExpiresAt = 0;
+
+function expiresSoon(token: string) {
+  if (token !== tokenSeen) {
+    tokenSeen = token;
+    try {
+      const { iat, exp } = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+      tokenExpiresAt = Date.now() + (exp - iat) * 1000;
+    } catch {
+      tokenExpiresAt = Infinity; // unreadable: let the server decide
+    }
+  }
+  return Date.now() > tokenExpiresAt - 30_000;
+}
+
+api.interceptors.request.use(async (config: Config) => {
+  if (config._anonymous) return config;
   const auth = useAuthStore.getState();
-  // Just opened the app with a saved session: get an access token first (briefly),
-  // so the first page load already sees the organizer's data.
-  if (!auth.accessToken && auth.hasSession && navigator.onLine && !PUBLIC_AUTH.test(config.url ?? "")) {
+  // Just opened the app with a saved session, or the token is about to expire: get a fresh
+  // one first (briefly), so requests don't go out with a token the server will refuse.
+  const stale = !auth.accessToken || expiresSoon(auth.accessToken);
+  if (stale && auth.hasSession && navigator.onLine && !PUBLIC_AUTH.test(config.url ?? "")) {
     await Promise.race([refreshAccessToken(), new Promise((r) => setTimeout(r, 4000))]);
   }
   const token = useAuthStore.getState().accessToken;
@@ -88,11 +113,20 @@ api.interceptors.response.use(
     const original = error.config as Config | undefined;
     if (!original) return Promise.reject(error);
 
-    if (error.response?.status === 401 && !original._retry && !PUBLIC_AUTH.test(original.url ?? "")) {
-      original._retry = true;
-      const token = await refreshAccessToken();
-      if (token) {
-        original.headers.Authorization = `Bearer ${token}`;
+    if (error.response?.status === 401 && !PUBLIC_AUTH.test(original.url ?? "")) {
+      if (!original._retry) {
+        original._retry = true;
+        const token = await refreshAccessToken();
+        if (token) {
+          original.headers.Authorization = `Bearer ${token}`;
+          return api(original);
+        }
+      }
+      // Still refused: public pages (scores, tournaments) must load whatever state the
+      // login is in, so read once more as a spectator. Organizer-only reads still get 401.
+      if ((original.method ?? "get").toLowerCase() === "get" && !original._anonymous) {
+        original._anonymous = true;
+        original.headers.delete("Authorization");
         return api(original);
       }
     }

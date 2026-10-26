@@ -9,7 +9,7 @@ import { AuthLayout } from '../components/layout/AuthLayout'
 import { GoogleButton } from '../components/auth/GoogleButton'
 
 export default function Register() {
-  const [form, setForm] = useState({ username: '', email: '', password: '' })
+  const [form, setForm] = useState({ name: '', username: '', email: '', password: '' })
   const [loading, setLoading] = useState(false)
   const setSession = useAuthStore((s) => s.setSession)
   const navigate = useNavigate()
@@ -37,8 +37,11 @@ export default function Register() {
     <AuthLayout title="Create an organizer account" subtitle="Free. Takes a minute. Spectators don't need an account.">
       <GoogleButton />
       <form onSubmit={handleSubmit} className="space-y-5 mt-6">
-        <Input label="Your name" name="username" autoComplete="nickname" value={form.username}
-          onChange={handleChange} required placeholder="e.g. Rahul" />
+        <Input label="Your name" name="name" autoComplete="name" value={form.name}
+          onChange={handleChange} required maxLength={150} placeholder="e.g. Rahul Sharma" />
+        <Input label="Username" name="username" autoComplete="username" value={form.username}
+          onChange={handleChange} required maxLength={150} pattern="[\w.@+\-]+" placeholder="e.g. rahul_07"
+          title="Letters, numbers and . _ - @ + only, no spaces" hint="Unique, no spaces" />
         <Input label="Email" name="email" type="email" autoComplete="email" value={form.email}
           onChange={handleChange} required placeholder="you@example.com" />
         <Input label="Password" name="password" type="password" autoComplete="new-password" value={form.password}

@@ -14,12 +14,12 @@ class TournamentSerializer(serializers.ModelSerializer):
     class Meta:
         model = Tournament
         fields = (
-            "id", "name", "overs", "total_teams", "players_per_team",
+            "id", "code", "name", "overs", "total_teams", "players_per_team",
             "pool_count", "status", "created_by", "organizer", "created_at", "updated_at",
             "mot_player", "registration_open", "max_overs_per_bowler", "third_place_match",
             "is_owner", "can_score", "team_count",
         )
-        read_only_fields = ("id", "status", "created_by", "created_at", "updated_at", "mot_player")
+        read_only_fields = ("id", "code", "status", "created_by", "created_at", "updated_at", "mot_player")
 
     def _user(self):
         request = self.context.get("request")

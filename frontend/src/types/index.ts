@@ -2,16 +2,32 @@
 
 export interface User {
   id: string;
+  name: string;
   email: string;
   username: string;
   email_verified: boolean;
   date_joined: string;
+  role: Role;
+  /** Subscribers and Admins can create tournaments. */
+  can_organize: boolean;
+}
+
+/** USER: watch and score where added. SUBSCRIBER: also create tournaments. ADMIN: manage users and every tournament. */
+export type Role = "USER" | "SUBSCRIBER" | "ADMIN";
+
+/** A row on the admin Users page. */
+export interface ManagedUser extends Omit<User, "can_organize"> {
+  is_active: boolean;
+  is_superuser: boolean;
+  tournament_count: number;
 }
 
 export type TournamentStatus = "SETUP" | "POOL_STAGE" | "KNOCKOUTS" | "COMPLETED";
 
 export interface Tournament {
   id: string;
+  /** Short public ID viewers can search for, e.g. "7K3M9P". */
+  code: string;
   name: string;
   overs: number;
   total_teams: number;

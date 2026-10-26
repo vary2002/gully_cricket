@@ -2,7 +2,7 @@ import { type ReactNode } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuthStore } from '../../store/authStore'
 import { logout } from '../../services/api'
-import { LogOut, ChevronRight, Trophy } from 'lucide-react'
+import { LogOut, ChevronRight, ShieldCheck, Trophy, User } from 'lucide-react'
 import { VerifyEmailBanner } from '../auth/VerifyEmailBanner'
 
 export interface BreadcrumbItem {
@@ -31,9 +31,34 @@ export function Logo({ to, subtitle }: { to: string; subtitle: string }) {
   )
 }
 
+/** The logged-in user's username; opens their tournaments. `compact` hides the name on phones. */
+export function AccountLink({ compact = false }: { compact?: boolean }) {
+  const user = useAuthStore((s) => s.user)
+  const label = user?.username ?? 'My tournaments'
+  return (
+    <Link to="/dashboard" title="My tournaments" aria-label={`${label} — my tournaments`}
+      className="flex items-center gap-2 min-w-0 px-3 py-2 rounded-xl text-sm font-semibold text-white bg-white/[.06] border border-white/10 hover:border-neon-cyan/40 hover:text-neon-cyan transition">
+      <User className="w-4 h-4 shrink-0" />
+      <span className={`truncate max-w-[9rem] ${compact ? 'hidden sm:inline' : ''}`}>{label}</span>
+    </Link>
+  )
+}
+
+/** "Users" link to user management; only shown to Admins. */
+export function AdminLink() {
+  const isAdmin = useAuthStore((s) => s.user?.role === 'ADMIN')
+  if (!isAdmin) return null
+  return (
+    <Link to="/users" title="User management" aria-label="User management"
+      className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-sm font-medium text-ink-300 hover:text-white hover:bg-white/[.05] transition">
+      <ShieldCheck className="w-4 h-4 text-neon-violet" />
+      <span className="hidden sm:inline">Users</span>
+    </Link>
+  )
+}
+
 /** Top bar for organizer pages. */
 export function Navbar({ breadcrumbs = [], actions }: NavbarProps) {
-  const user = useAuthStore((s) => s.user)
   const navigate = useNavigate()
 
   return (
@@ -41,7 +66,7 @@ export function Navbar({ breadcrumbs = [], actions }: NavbarProps) {
       <VerifyEmailBanner />
       <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0">
-          <Logo to="/dashboard" subtitle="Organizer" />
+          <Logo to="/" subtitle="Organizer" />
           {breadcrumbs.length > 0 && (
             <div className="flex items-center gap-1 min-w-0 ml-1 pl-3 border-l border-white/[.08]">
               {breadcrumbs.map((b, i) => (
@@ -62,7 +87,8 @@ export function Navbar({ breadcrumbs = [], actions }: NavbarProps) {
 
         <div className="flex items-center gap-2 shrink-0">
           {actions}
-          {user && <span className="hidden md:inline text-sm text-ink-400">{user.username}</span>}
+          <AdminLink />
+          <AccountLink compact />
           <button
             onClick={async () => { await logout(); navigate('/') }}
             className="flex items-center gap-1.5 text-sm text-ink-300 hover:text-white transition px-3 py-2 rounded-lg hover:bg-white/[.05]"

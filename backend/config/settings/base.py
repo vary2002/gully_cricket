@@ -152,7 +152,7 @@ STORAGES = {
 GOOGLE_CLIENT_ID = config("GOOGLE_CLIENT_ID", default="")
 
 # ---------------------------------------------------------------------------
-# Email (password reset). Console backend prints emails in development.
+# Email (account confirmation, password reset). The console backend only prints emails.
 # ---------------------------------------------------------------------------
 
 EMAIL_BACKEND = config("EMAIL_BACKEND", default="django.core.mail.backends.console.EmailBackend")
@@ -161,6 +161,8 @@ EMAIL_PORT = config("EMAIL_PORT", default=587, cast=int)
 EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
 EMAIL_USE_TLS = config("EMAIL_USE_TLS", default=True, cast=bool)
+# Seconds; without it an unresponsive mail server would hang sign-up.
+EMAIL_TIMEOUT = config("EMAIL_TIMEOUT", default=10, cast=int)
 DEFAULT_FROM_EMAIL = config("DEFAULT_FROM_EMAIL", default="Gully Cricket <no-reply@localhost>")
 
 # DLS (rain rule): average score in an uninterrupted 50-over innings at this level. The

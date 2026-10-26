@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { Share2, Star, Trophy, UserPlus } from "lucide-react";
+import { Settings2, Share2, Star, Trophy, UserPlus } from "lucide-react";
 import api from "../services/api";
 import type { Match, Pool, PoolStandings, Team, Tournament, TournamentStats } from "../types";
 import { PublicNav } from "../components/layout/PublicNav";
@@ -95,14 +95,22 @@ export default function PublicTournament() {
         <div className="max-w-6xl mx-auto px-4 py-8 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <Badge status={tournament.status} />
-            <button onClick={() => shareLink(tournament.name)} className="flex items-center gap-2 text-sm text-ink-300 hover:text-white px-3 py-2 rounded-lg bg-white/5">
-              <Share2 className="w-4 h-4" /> Share
-            </button>
+            <div className="flex items-center gap-2">
+              {(tournament.is_owner || tournament.can_score) && (
+                <Link to={`/tournaments/${tournament.id}`} className="flex items-center gap-2 text-sm text-ink-300 hover:text-white px-3 py-2 rounded-lg bg-white/5">
+                  <Settings2 className="w-4 h-4" /> Manage
+                </Link>
+              )}
+              <button onClick={() => shareLink(tournament.name)} className="flex items-center gap-2 text-sm text-ink-300 hover:text-white px-3 py-2 rounded-lg bg-white/5">
+                <Share2 className="w-4 h-4" /> Share
+              </button>
+            </div>
           </div>
           <h1 className="text-3xl md:text-5xl font-display font-bold">{tournament.name}</h1>
           <p className="text-ink-300">
             {tournament.team_count} teams · {tournament.overs} overs a side ·{" "}
-            {tournament.pool_count === 1 ? "league + semi-finals" : `${tournament.pool_count} pools + semi-finals`} · organized by {tournament.organizer}
+            {tournament.pool_count === 1 ? "league + semi-finals" : `${tournament.pool_count} pools + semi-finals`} · organized by {tournament.organizer} ·{" "}
+            <span className="whitespace-nowrap">ID <span className="font-mono text-white">{tournament.code}</span></span>
           </p>
           {(champion || mot) && (
             <div className="flex flex-wrap gap-3">

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { ClipboardList, Radio, Smartphone, Trophy, Users } from "lucide-react";
+import { ClipboardList, Radio, Search, Smartphone, Trophy, Users, X } from "lucide-react";
 import api from "../services/api";
 import type { Match, Tournament } from "../types";
 import { PublicNav } from "../components/layout/PublicNav";
@@ -30,10 +30,40 @@ function MatchGrid({ title, matches, id }: { title: string; matches: Match[]; id
   );
 }
 
+/** Tournaments matching the search box (by name or tournament ID); null while the box is empty. */
+function useTournamentSearch(query: string) {
+  const [results, setResults] = useState<Tournament[] | null>(null);
+  const latest = useRef(0);
+
+  useEffect(() => {
+    const q = query.trim();
+    const ticket = ++latest.current;
+    if (!q) {
+      setResults(null);
+      return;
+    }
+    // Wait for a pause in typing; answers to older searches are ignored.
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.get<Tournament[]>("/tournaments/", { params: { search: q } });
+        if (ticket === latest.current) setResults(res.data);
+      } catch {
+        if (ticket === latest.current) setResults([]);
+      }
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  return results;
+}
+
 export default function Home() {
   const [feed, setFeed] = useState<Feed | null>(null);
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
+  const results = useTournamentSearch(query);
+  const searching = query.trim() !== "";
 
   const load = useCallback(async () => {
     try {
@@ -64,7 +94,7 @@ export default function Home() {
       <header className="mesh-hero border-b border-white/5">
         <div className="max-w-6xl mx-auto px-4 py-14 md:py-20">
           <h1 className="font-display font-bold text-4xl md:text-6xl leading-tight max-w-3xl">
-            Live scores for your local cricket tournament.
+            Live scores for your cricket tournament.
           </h1>
           <p className="text-ink-300 text-lg mt-5 max-w-2xl">
             Organizers score ball-by-ball from a phone. Players and fans follow every run, the points table and the
@@ -82,9 +112,52 @@ export default function Home() {
       </header>
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 py-10 space-y-12">
-        {loading && <div className="h-40 rounded-2xl bg-white/5 animate-pulse" />}
+        <div className="relative">
+          <Search className="w-5 h-5 text-ink-500 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            placeholder="Search your live tournament by name or ID"
+            aria-label="Search your live tournament by name or tournament ID"
+            enterKeyHint="search"
+            className="w-full bg-white/[.04] border border-white/[.10] rounded-2xl pl-12 pr-12 py-4 text-base text-white placeholder:text-ink-500 focus:outline-none focus:ring-2 focus:ring-neon-cyan/40 focus:border-neon-cyan/40 transition [&::-webkit-search-cancel-button]:hidden"
+          />
+          {searching && (
+            <button onClick={() => setQuery("")} aria-label="Clear search"
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-ink-400 hover:text-white hover:bg-white/5">
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
 
-        {feed && (
+        {searching && (
+          <section className="space-y-3" aria-live="polite">
+            {results === null ? (
+              <div className="h-24 rounded-2xl bg-white/5 animate-pulse" />
+            ) : results.length ? (
+              <>
+                <h2 className="font-display font-semibold text-xl">
+                  {results.length} {results.length === 1 ? "tournament" : "tournaments"} found
+                </h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {results.map((t) => <TournamentCard key={t.id} t={t} />)}
+                </div>
+              </>
+            ) : (
+              <div className="glass rounded-2xl p-10 text-center">
+                <Search className="w-10 h-10 text-ink-600 mx-auto mb-4" />
+                <p className="text-lg font-semibold">No tournaments matching your search</p>
+                <p className="text-ink-400 mt-1">Check the spelling, or ask the organizer for the 6-character tournament ID.</p>
+              </div>
+            )}
+          </section>
+        )}
+
+        {!searching && loading && <div className="h-40 rounded-2xl bg-white/5 animate-pulse" />}
+
+        {!searching && feed && (
           <>
             <div id="live" className="scroll-mt-20">
               {feed.live.length ? (
@@ -98,7 +171,7 @@ export default function Home() {
           </>
         )}
 
-        {active.length > 0 && (
+        {!searching && active.length > 0 && (
           <section className="space-y-3">
             <h2 className="font-display font-semibold text-xl">Tournaments</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -106,7 +179,7 @@ export default function Home() {
             </div>
           </section>
         )}
-        {finished.length > 0 && (
+        {!searching && finished.length > 0 && (
           <section className="space-y-3">
             <h2 className="font-display font-semibold text-xl text-ink-300">Finished tournaments</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -115,7 +188,7 @@ export default function Home() {
           </section>
         )}
 
-        {nothing && (
+        {!searching && nothing && (
           <div className="glass rounded-2xl p-10 text-center">
             <Trophy className="w-10 h-10 text-ink-600 mx-auto mb-4" />
             <p className="text-lg font-semibold">No tournaments yet</p>
@@ -153,7 +226,7 @@ function TournamentCard({ t }: { t: Tournament }) {
         <Badge status={t.status} />
       </div>
       <p className="text-sm text-ink-400 mt-2">
-        {t.team_count} teams · {t.overs} overs · by {t.organizer}
+        {t.team_count} teams · {t.overs} overs · by {t.organizer} · ID <span className="font-mono text-ink-300">{t.code}</span>
       </p>
       {t.status === "SETUP" && t.registration_open && (
         <p className="text-sm text-neon-cyan mt-2">Team registration is open →</p>

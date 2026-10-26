@@ -9,6 +9,7 @@ urlpatterns = [
     path("admin/", admin.site.urls),
     # API routes
     path("api/auth/", include("apps.users.urls")),
+    path("api/users/", include("apps.users.manage_urls")),
     path("api/tournaments/", include("apps.tournament.urls")),
     path("api/", include("apps.teams.urls")),
     path("api/", include("apps.matches.urls")),

@@ -55,6 +55,7 @@ services:
       EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
       EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
       DEFAULT_FROM_EMAIL: ${DEFAULT_FROM_EMAIL:-Gully Cricket <no-reply@localhost>}
+      EMAIL_TIMEOUT: ${EMAIL_TIMEOUT:-10}
       REQUIRE_EMAIL_VERIFICATION: ${REQUIRE_EMAIL_VERIFICATION:-true}
       # The login cookie is Secure by default; set false only if you serve plain http.
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-true}
@@ -81,8 +82,9 @@ services:
     mem_limit: ${FRONTEND_MEM_LIMIT:-32m}
     depends_on:
       - backend
+    # Set HTTP_BIND=127.0.0.1:8080 when an HTTPS proxy (e.g. Caddy) on the same server sits in front.
     ports:
-      - "80:80"
+      - "${HTTP_BIND:-80}:80"
 
 volumes:
   postgres_data:

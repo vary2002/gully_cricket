@@ -21,6 +21,7 @@ import PublicTournament from "./pages/PublicTournament";
 import PlayerProfile from "./pages/PlayerProfile";
 import PublicRegistration from "./pages/PublicRegistration";
 import NotFound from "./pages/NotFound";
+import UserManagement from "./pages/UserManagement";
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
@@ -28,6 +29,12 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   if (!isAuthenticated) {
     return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />;
   }
+  return <>{children}</>;
+}
+
+function AdminRoute({ children }: { children: React.ReactNode }) {
+  const role = useAuthStore((s) => s.user?.role);
+  if (role !== "ADMIN") return <NotFound />;
   return <>{children}</>;
 }
 
@@ -86,6 +93,7 @@ export default function App() {
         <Route path="/tournaments/:id" element={<ProtectedRoute><TournamentDetail /></ProtectedRoute>} />
         <Route path="/matches/:id" element={<ProtectedRoute><MatchDetail /></ProtectedRoute>} />
         <Route path="/matches/:id/live" element={<ProtectedRoute><LiveScoring /></ProtectedRoute>} />
+        <Route path="/users" element={<ProtectedRoute><AdminRoute><UserManagement /></AdminRoute></ProtectedRoute>} />
 
         <Route path="*" element={<NotFound />} />
       </Routes>

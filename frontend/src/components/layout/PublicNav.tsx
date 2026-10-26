@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { useAuthStore } from "../../store/authStore";
-import { Logo } from "./Navbar";
+import { AccountLink, AdminLink, Logo } from "./Navbar";
 
 interface PublicNavProps {
   liveCount?: number;
@@ -32,9 +32,10 @@ export function PublicNav({ liveCount = 0 }: PublicNavProps) {
 
         <div className="flex items-center gap-2">
           {isAuthenticated ? (
-            <Link to="/dashboard" className="bg-white text-ink-950 px-4 py-2 rounded-xl text-sm font-semibold hover:bg-neon-cyan transition">
-              My tournaments
-            </Link>
+            <>
+              <AdminLink />
+              <AccountLink />
+            </>
           ) : (
             <>
               <Link to="/login" className="text-sm font-medium text-white hover:text-neon-cyan transition px-3 py-2">
